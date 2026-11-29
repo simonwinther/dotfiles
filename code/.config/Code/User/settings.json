@@ -1,5 +1,5 @@
 {
-  "keyboard.dispatch": "keyCode",
+  "keyboard.dispatch": "code",
   "latex-workshop.intellisense.useTabStops.enabled": true,
   // 🔤 ---- Spell Checking ----
   "cSpell.userWords": ["linecap", "Mostafa", "Pressable"],
@@ -173,7 +173,7 @@
     "plaintext": true,
     "markdown": true,
     "scminput": false,
-    "python": false,
+    "python": true,
     "latex": false,
     "c": true,
   },

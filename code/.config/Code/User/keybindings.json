@@ -4,4 +4,10 @@
     "key": "ctrl+shift+enter",
     "command": "notebook.execute",
   },
+  {
+    // The unmodified Danish ½ key, immediately left of 1.
+    "key": "[Backquote]",
+    "command": "editor.action.inlineSuggest.trigger",
+    "when": "editorTextFocus && !editorReadonly",
+  },
 ]
