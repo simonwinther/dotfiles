@@ -5,8 +5,8 @@
     "command": "notebook.execute",
   },
   {
-    // The unmodified Danish ½ key, immediately left of 1.
-    "key": "[Backquote]",
+    // With keyCode dispatch, the Danish ½ key reports key code 220 (backslash).
+    "key": "\\",
     "command": "editor.action.inlineSuggest.trigger",
     "when": "editorTextFocus && !editorReadonly",
   },

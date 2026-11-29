@@ -1,5 +1,5 @@
 {
-  "keyboard.dispatch": "code",
+  "keyboard.dispatch": "keyCode",
   "latex-workshop.intellisense.useTabStops.enabled": true,
   // 🔤 ---- Spell Checking ----
   "cSpell.userWords": ["linecap", "Mostafa", "Pressable"],
@@ -152,7 +152,7 @@
     "editor.defaultFormatter": "esbenp.prettier-vscode",
   },
   "go.toolsManagement.autoUpdate": true,
-  "editor.inlineSuggest.enabled": true,
+  "editor.inlineSuggest.enabled": false,
   "editor.fontSize": 12,
   "editor.lineNumbers": "relative",
   "editor.codeActionsOnSave": {
