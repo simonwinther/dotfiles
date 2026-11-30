@@ -745,8 +745,20 @@ fn scan_args(command: &mut Command, options: &Options, action: &str) {
 }
 
 pub fn pick(options: &Options) -> Result<()> {
-    let Some(selection) = tui::pick(options)? else {
-        return Ok(());
+    let selection = match tui::pick(options)? {
+        tui::PickerExit::Closed => return Ok(()),
+        tui::PickerExit::SearchPdfContents(query) => {
+            let mut command = Command::new("pdf-content-picker");
+            if options.all {
+                command.arg("--all");
+            }
+            let error = command
+                .arg(format!("--query={query}"))
+                .arg(&options.root)
+                .exec();
+            return Err(format!("Could not start pdf-content-picker: {error}").into());
+        }
+        tui::PickerExit::Selected(selection) => selection,
     };
     let paths = checked_files(selection.paths)?;
     match selection.action {
@@ -1106,6 +1118,7 @@ Index maintenance:
 
 The picker shows cached results first, refreshes in the background on open,
 and refreshes every 30 seconds while open. Ctrl+R refreshes immediately.
+In PDF mode, Ctrl+F searches PDF page contents in the same directory tree.
 FILE_PICKER_INDEX overrides the SQLite cache path.
 Without an action, open the Ratatui picker in the current terminal.
 ";

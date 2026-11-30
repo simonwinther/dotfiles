@@ -3,7 +3,17 @@
 Super+Alt+Z opens the file picker, and Super+Z opens the PDF picker. Both use a
 Ratatui interface backed by a local SQLite index. Cached filenames appear
 immediately while a background scan refreshes the results. Files are sorted
-newest first; search matches filenames and paths without reading file contents.
+newest first. Typing in either picker searches filenames and paths.
+
+In the PDF picker, press **Ctrl+F** to search inside all PDFs under the current
+root. Type a phrase such as `non-maximum supression`. Fuzzy matching works on
+passages of extracted text and includes phrases wrapped across lines. Results
+appear as documents are read and show the filename, page, and passage. Move
+with the arrow keys to preview each page, then press Enter to open it at that
+page in Zathura. The first search extracts text as you browse. Later searches reuse passages
+from a private cache under `$XDG_CACHE_HOME/file-picker` (normally
+`~/.cache/file-picker`) and re-read changed PDFs. Image-only scans need an OCR
+text layer to be searchable.
 
 The picker opens a disposable floating terminal on the current workspace.
 Selecting a file or pressing Escape closes the window. A shared terminal host
@@ -15,6 +25,7 @@ workspaces. Opening another mode closes the previous picker.
 | Enter | Copy selected files, or open the selected PDF |
 | Tab / Shift+Tab | Select or deselect files |
 | Ctrl+D / Ctrl+U | Scroll half a page |
+| Ctrl+F | Search PDF contents (PDF picker) |
 | Ctrl+G | Open a native drag card |
 | Ctrl+Y | Copy an absolute path |
 | Ctrl+R | Refresh the current scope |
@@ -33,8 +44,10 @@ service. Rebuild the host configuration after editing the source.
 On other distributions, Stow owns the file-picker and Hyprland configuration.
 The portable build launcher uses the shared Rust build helper and keeps its
 source snapshot, compiler output, and executables in the local cache. Runtime
-requirements include SQLite, fd, Ghostty, clipboard tools, and Zathura for PDFs;
-the drag helper also requires GTK 4.
+requirements include SQLite, fd, Ghostty, clipboard tools, and Zathura for PDFs.
+PDF content search uses Python 3, fzf, and Poppler utilities. Ghostty uses
+kitten for graphical page previews. Other terminals can show page text.
+The drag helper also requires GTK 4.
 
 Index maintenance can refresh, inspect, remove cached paths, or clear a scope.
 Removing an index entry never deletes the actual file. The command help lists

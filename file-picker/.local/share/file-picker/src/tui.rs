@@ -51,6 +51,12 @@ pub(super) struct Selection {
     pub action: SelectionAction,
 }
 
+pub(super) enum PickerExit {
+    Closed,
+    Selected(Selection),
+    SearchPdfContents(String),
+}
+
 #[derive(Clone, Copy)]
 enum Choice {
     Default,
@@ -547,15 +553,14 @@ impl Picker {
         Some(Selection { paths, action })
     }
 
-    /// Returns true when the picker is cancelled. Actions are queued until the
-    /// current fuzzy match completes, so fast typing + Enter cannot select a stale row.
-    fn key(&mut self, key: KeyEvent) -> Result<bool> {
+    /// Queue file actions until matching completes so typing followed by Enter selects a current row.
+    fn key(&mut self, key: KeyEvent) -> Result<Option<PickerExit>> {
         if key.kind == KeyEventKind::Release {
-            return Ok(false);
+            return Ok(None);
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
-            return Ok(true);
+            return Ok(Some(PickerExit::Closed));
         }
         if let Some((_, selected)) = &mut self.menu {
             match key.code {
@@ -567,7 +572,7 @@ impl Picker {
                 KeyCode::Enter => self.pending = Some(Choice::Default),
                 _ => {}
             }
-            return Ok(false);
+            return Ok(None);
         }
         if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('s' | 'S'))
         {
@@ -579,7 +584,7 @@ impl Picker {
                     prefix: String::new(),
                 })
             };
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(jump) = &mut self.jump {
             match key.code {
@@ -602,7 +607,7 @@ impl Picker {
                 }
                 _ => {}
             }
-            return Ok(false);
+            return Ok(None);
         }
         match key.code {
             KeyCode::Enter => self.pending = Some(Choice::Default),
@@ -612,6 +617,9 @@ impl Picker {
             KeyCode::PageUp => self.move_by(-(self.rows as isize)),
             KeyCode::Tab => self.toggle(false),
             KeyCode::BackTab => self.toggle(true),
+            KeyCode::Char('f') if ctrl && self.options.pdf => {
+                return Ok(Some(PickerExit::SearchPdfContents(self.query.clone())));
+            }
             KeyCode::Char('d') if ctrl => self.move_by((self.rows / 2).max(1) as isize),
             KeyCode::Char('u') if ctrl => self.move_by(-((self.rows / 2).max(1) as isize)),
             KeyCode::Char('n') if ctrl => self.move_by(1),
@@ -703,7 +711,7 @@ impl Picker {
             }
             _ => {}
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn finish_menu(&mut self) -> Option<Selection> {
@@ -901,7 +909,7 @@ impl Picker {
         let hints = if self.options.recent {
             "Enter choose action   Alt+S jump   Ctrl+D/U half page\nCtrl+T sort   Ctrl+R refresh   Esc close"
         } else if self.options.pdf {
-            "Enter open   Alt+S jump   Ctrl+D/U half page\nCtrl+T sort   Ctrl+R refresh   Esc close"
+            "Enter open   Ctrl+F search contents   Alt+S jump\nCtrl+D/U half page   Ctrl+T sort   Ctrl+R refresh   Esc close"
         } else {
             "Enter copy   Ctrl+O open   Ctrl+G drag   Ctrl+Y path   Tab select\nAlt+S jump   Ctrl+D/U half page   Ctrl+T sort   Ctrl+R refresh\nCtrl+A all files   Ctrl+S whole PC   Esc close"
         };
@@ -949,7 +957,7 @@ impl Drop for PasteMode {
     }
 }
 
-pub(super) fn pick(options: &Options) -> Result<Option<Selection>> {
+pub(super) fn pick(options: &Options) -> Result<PickerExit> {
     // The cached snapshot loads while the desktop palette is detected.
     let scan = Scan::start(options)?;
     let mut picker = Picker::new(options);
@@ -1007,7 +1015,7 @@ pub(super) fn pick(options: &Options) -> Result<Option<Selection>> {
                         redraw = true;
                         continue;
                     }
-                    return Ok(Some(selection));
+                    return Ok(PickerExit::Selected(selection));
                 }
             }
             if redraw {
@@ -1025,8 +1033,8 @@ pub(super) fn pick(options: &Options) -> Result<Option<Selection>> {
             redraw = true;
             match event::read()? {
                 Event::Key(key) => {
-                    if picker.key(key)? {
-                        return Ok(None);
+                    if let Some(exit) = picker.key(key)? {
+                        return Ok(exit);
                     }
                 }
                 Event::Paste(text) if picker.jump.is_none() && picker.menu.is_none() => {
@@ -1108,6 +1116,19 @@ mod tests {
     }
 
     #[test]
+    fn content_search_carries_query_without_waiting_for_filename_results() {
+        let mut picker = Picker::new(&Options::parse([]).unwrap());
+        let shortcut = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(picker.key(shortcut).unwrap().is_none());
+        picker.options.pdf = true;
+        picker.insert("non-maximum supression");
+        assert!(matches!(
+            picker.key(shortcut).unwrap(),
+            Some(PickerExit::SearchPdfContents(query)) if query == "non-maximum supression"
+        ));
+    }
+
+    #[test]
     fn unicode_query_editing_and_paste_cannot_inject_terminal_controls() {
         let mut picker = fixture(&[]);
         picker.insert("aø\x1b\nb");
@@ -1140,11 +1161,12 @@ mod tests {
             .unwrap();
         assert_eq!(picker.selected, 27);
         assert_eq!(picker.query, "");
-        assert!(
+        assert!(matches!(
             picker
                 .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-                .unwrap()
-        );
+                .unwrap(),
+            Some(PickerExit::Closed)
+        ));
     }
 
     #[test]
@@ -1156,11 +1178,12 @@ mod tests {
         let selection = picker.finish_menu().unwrap();
         assert_eq!(selection.action, SelectionAction::OpenPdf);
         assert_eq!(selection.paths, [path]);
-        assert!(
+        assert!(matches!(
             picker
                 .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-                .unwrap()
-        );
+                .unwrap(),
+            Some(PickerExit::Closed)
+        ));
     }
 
     #[test]
