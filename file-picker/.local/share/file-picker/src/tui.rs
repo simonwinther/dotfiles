@@ -805,29 +805,30 @@ impl Picker {
             Paragraph::new(title).style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
             heading,
         );
-        input::draw_query(
-            frame,
-            search,
-            &self.query,
-            self.cursor,
-            view.map(|_| self.mode),
-            p.border,
-            self.jump.is_none() && self.menu.is_none(),
-        );
+        let snapshot = self.matcher.snapshot();
+        let count = snapshot.matched_item_count() as usize;
+        let unit = if self.options.pdf { "PDFs" } else { "files" };
+        input::QueryBar {
+            text: &self.query,
+            cursor: self.cursor,
+            mode: view.map(|_| self.mode),
+            count: format!("{count} / {} {unit}", snapshot.item_count()),
+            focused: self.jump.is_none() && self.menu.is_none(),
+        }
+        .draw(frame, search, p);
         let rows = files.height.max(1) as usize;
         if self.rows != rows {
             self.jump = None;
             self.rows = rows;
         }
-        self.selected = self.selected.min(self.count().saturating_sub(1));
+        self.selected = self.selected.min(count.saturating_sub(1));
         if self.selected < self.offset {
             self.offset = self.selected;
         }
         if self.selected >= self.offset + self.rows {
             self.offset = self.selected + 1 - self.rows;
         }
-        let end = (self.offset + self.rows).min(self.count());
-        let snapshot = self.matcher.snapshot();
+        let end = (self.offset + self.rows).min(count);
         let items: Vec<_> = snapshot
             .matched_items(self.offset as u32..end as u32)
             .enumerate()
@@ -885,7 +886,7 @@ impl Picker {
                 ListItem::new(Line::from(spans))
             })
             .collect();
-        let mut state = ListState::default().with_selected(if self.count() == 0 {
+        let mut state = ListState::default().with_selected(if count == 0 {
             None
         } else {
             Some(self.selected - self.offset)
@@ -898,7 +899,7 @@ impl Picker {
             files,
             &mut state,
         );
-        if self.count() == 0 {
+        if count == 0 {
             frame.render_widget(
                 Paragraph::new(if self.updating {
                     "Loading files…"
@@ -917,13 +918,11 @@ impl Picker {
             display_path(&self.options.root)
         };
         let detail = self.error.clone().unwrap_or_else(|| {
-            if !self.complete && self.count() > 0 {
-                return format!("{} shown · loading remaining files…", self.count());
+            if !self.complete && count > 0 {
+                return "Loading remaining files…".into();
             }
             format!(
-                "{} / {} files · {} · {}{}{}",
-                self.count(),
-                snapshot.item_count(),
+                "{} · {}{}{}",
                 scope,
                 self.options.sort.label(),
                 if self.updating { " · updating…" } else { "" },
@@ -1279,6 +1278,27 @@ mod tests {
                 .unwrap(),
             Some(PickerExit::Closed)
         ));
+    }
+
+    #[test]
+    fn query_border_shows_filtered_count_even_when_the_mode_and_count_need_separate_rows() {
+        let mut picker = fixture(&["/alpha.pdf".into(), "/beta.pdf".into()]);
+        picker.options.pdf = true;
+        picker.insert("alpha");
+        settle(&mut picker);
+        for (width, counter_y) in [(80, 2), (23, 4)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+            terminal.draw(|frame| picker.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = |y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            assert!(row(2).contains("INSERT"));
+            assert!(row(3).contains("alpha"));
+            assert!(row(counter_y).contains("1 / 2 PDFs"));
+        }
     }
 
     #[test]

@@ -139,23 +139,22 @@ impl Search {
         ])
         .areas(main);
         frame.render_widget(Paragraph::new("Search PDF contents").style(accent), title);
-        input::draw_query(
-            frame,
-            query,
-            &self.query,
-            self.cursor,
-            Some(self.mode),
-            palette.border,
-            true,
-        );
+        let snapshot = self.matcher.snapshot();
+        let count = snapshot.matched_item_count() as usize;
+        input::QueryBar {
+            text: &self.query,
+            cursor: self.cursor,
+            mode: Some(self.mode),
+            count: format!("{count} / {} passages", snapshot.item_count()),
+            focused: true,
+        }
+        .draw(frame, query, palette);
         let panes = [Constraint::Percentage(48), Constraint::Percentage(52)];
         let [list, preview] = if body.width < 66 {
             Layout::vertical(panes).areas(body)
         } else {
             Layout::horizontal(panes).areas(body)
         };
-        let snapshot = self.matcher.snapshot();
-        let count = snapshot.matched_item_count() as usize;
         self.rows = (usize::from(list.height) / 2).max(1);
         self.selected = self.selected.min(count.saturating_sub(1));
         self.offset = self
@@ -232,15 +231,9 @@ impl Search {
         frame.render_widget(border, preview);
         self.preview.update(page, page_area);
         self.preview.draw(frame, page_area);
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{count} / {} passages{}",
-                snapshot.item_count(),
-                if indexing { " · reading PDFs…" } else { "" }
-            ))
-            .style(muted),
-            status,
-        );
+        if indexing {
+            frame.render_widget(Paragraph::new("Reading PDFs…").style(muted), status);
+        }
         let hints = match self.mode {
             Mode::Insert => "Type to search   Enter open page   Esc normal mode",
             Mode::Leader => "Choose an action   Esc cancel",

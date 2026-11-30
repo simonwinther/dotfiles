@@ -122,37 +122,46 @@ pub(super) fn edit(query: &mut String, cursor: &mut usize, key: KeyEvent) -> boo
     false
 }
 
-pub(super) fn draw_query(
-    frame: &mut Frame,
-    area: Rect,
-    query: &str,
-    cursor: usize,
-    mode: Option<Mode>,
-    border: Color,
-    show_cursor: bool,
-) {
-    let title = match mode {
-        Some(mode) => format!(" {} ", mode.label()),
-        None => " Search ".into(),
-    };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border))
-        .title(title);
-    let input = block.inner(area);
-    let before = UnicodeWidthStr::width(&query[..cursor]);
-    let column = before.min(input.width.saturating_sub(1) as usize);
-    frame.render_widget(
-        Paragraph::new(query)
-            .scroll((0, (before - column).min(u16::MAX as usize) as u16))
-            .block(block),
-        area,
-    );
-    if show_cursor
-        && input.width > 0
-        && input.height > 0
-        && mode.is_none_or(|mode| mode == Mode::Insert)
-    {
-        frame.set_cursor_position((input.x + column as u16, input.y));
+pub(super) struct QueryBar<'a> {
+    pub text: &'a str,
+    pub cursor: usize,
+    pub mode: Option<Mode>,
+    pub count: String,
+    pub focused: bool,
+}
+
+impl QueryBar<'_> {
+    pub fn draw(self, frame: &mut Frame, area: Rect, palette: Palette) {
+        let title = match self.mode {
+            Some(mode) => format!(" {} ", mode.label()),
+            None => " Search ".into(),
+        };
+        let fits_on_top = title.len() + self.count.len() + 5 <= usize::from(area.width);
+        let counter = Line::styled(
+            format!(" {} ", self.count),
+            Style::default().fg(palette.muted),
+        )
+        .right_aligned();
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(palette.border))
+            .title(title);
+        let block = if fits_on_top {
+            block.title_top(counter)
+        } else {
+            block.title_bottom(counter)
+        };
+        let input = block.inner(area);
+        let before = UnicodeWidthStr::width(&self.text[..self.cursor]);
+        let column = before.min(input.width.saturating_sub(1) as usize);
+        frame.render_widget(
+            Paragraph::new(self.text)
+                .scroll((0, (before - column).min(u16::MAX as usize) as u16))
+                .block(block),
+            area,
+        );
+        if self.focused && !input.is_empty() && self.mode.is_none_or(|mode| mode == Mode::Insert) {
+            frame.set_cursor_position((input.x + column as u16, input.y));
+        }
     }
 }
