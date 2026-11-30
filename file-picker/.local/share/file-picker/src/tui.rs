@@ -293,6 +293,7 @@ fn labels(count: usize) -> Vec<String> {
 }
 
 struct Picker {
+    pdf_parent: Option<Box<Picker>>,
     initial: Options,
     options: Options,
     matcher: Nucleo<File>,
@@ -349,6 +350,7 @@ impl Palette {
 impl Picker {
     fn new(options: &Options) -> Self {
         Self {
+            pdf_parent: None,
             initial: options.clone(),
             options: options.clone(),
             matcher: matcher(),
@@ -382,6 +384,36 @@ impl Picker {
                 Mode::Insert
             },
         }
+    }
+
+    fn filename_view(&self) -> Option<leader::View> {
+        if self.options.pdf {
+            Some(leader::View::PdfFiles)
+        } else {
+            self.pdf_parent.as_ref().map(|_| leader::View::AllFiles)
+        }
+    }
+
+    fn browse_all_files(&mut self) -> Result<()> {
+        let options = Options {
+            pdf: false,
+            action: crate::Action::Pick,
+            ..self.options.clone()
+        };
+        let scan = Scan::start(&options)?;
+        let mut files = Self::new(&options);
+        files.follow(scan);
+        // Resume this exact PDF list (query, cursor, selection) when the user goes back.
+        self.scan = None;
+        let pdf = std::mem::replace(self, files);
+        self.pdf_parent = Some(Box::new(pdf));
+        Ok(())
+    }
+
+    fn refresh_scope(&mut self, root: PathBuf, all: bool) -> Result<()> {
+        self.options.root = root;
+        self.options.all = all;
+        self.refresh()
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -579,25 +611,35 @@ impl Picker {
         if ctrl && key.code == KeyCode::Char('c') {
             return Ok(Some(PickerExit::Closed));
         }
-        if self.mode == Mode::Leader {
+        let view = self.filename_view();
+        if let Some(view) = view
+            && self.mode == Mode::Leader
+        {
             self.mode = Mode::Normal;
-            match leader::action(leader::View::Files, key.code) {
+            match leader::action(view, key.code) {
                 Some(leader::Action::Contents) => {
                     return Ok(Some(PickerExit::SearchPdfContents(self.query.clone())));
                 }
-                Some(leader::Action::CopyPath) => {
-                    self.pending = Some(Choice::Action(SelectionAction::Path))
+                Some(leader::Action::BrowseAll) => self.browse_all_files()?,
+                Some(leader::Action::Select(action)) => self.pending = Some(Choice::Action(action)),
+                Some(leader::Action::Refresh) => {
+                    self.refresh_scope(self.initial.root.clone(), self.initial.all)?
                 }
-                Some(leader::Action::Refresh) => self.refresh()?,
+                Some(leader::Action::IncludeHidden) => {
+                    self.refresh_scope(self.initial.root.clone(), true)?
+                }
+                Some(leader::Action::WholeComputer) => {
+                    self.refresh_scope(PathBuf::from("/"), true)?
+                }
                 Some(leader::Action::Sort) => self.toggle_sort()?,
                 None => {}
             }
             return Ok(None);
         }
-        if self.options.pdf && key.code == KeyCode::Esc && self.jump.take().is_some() {
+        if view.is_some() && key.code == KeyCode::Esc && self.jump.take().is_some() {
             return Ok(None);
         }
-        let key = if self.options.pdf && self.jump.is_none() {
+        let key = if view.is_some() && self.jump.is_none() {
             let Some(key) = self.mode.translate(key) else {
                 return Ok(None);
             };
@@ -606,6 +648,13 @@ impl Picker {
             key
         };
         if key.code == KeyCode::Esc {
+            if let Some(pdf) = self.pdf_parent.take() {
+                *self = *pdf;
+                if let Err(error) = self.refresh() {
+                    self.error = Some(error.to_string());
+                }
+                return Ok(None);
+            }
             return Ok(Some(PickerExit::Closed));
         }
         if let Some((_, selected)) = &mut self.menu {
@@ -663,8 +712,8 @@ impl Picker {
             KeyCode::PageUp => self.move_by(-(self.rows as isize)),
             KeyCode::Tab => self.toggle(false),
             KeyCode::BackTab => self.toggle(true),
-            KeyCode::Char('f') if ctrl && self.options.pdf => self.move_by(self.rows as isize),
-            KeyCode::Char('b') if ctrl && self.options.pdf => self.move_by(-(self.rows as isize)),
+            KeyCode::Char('f') if ctrl && view.is_some() => self.move_by(self.rows as isize),
+            KeyCode::Char('b') if ctrl && view.is_some() => self.move_by(-(self.rows as isize)),
             KeyCode::Char('d') if ctrl => self.move_by((self.rows / 2).max(1) as isize),
             KeyCode::Char('u') if ctrl => self.move_by(-((self.rows / 2).max(1) as isize)),
             KeyCode::Char('n') if ctrl => self.move_by(1),
@@ -680,25 +729,19 @@ impl Picker {
             }
             KeyCode::Char('t') if ctrl => self.toggle_sort()?,
             KeyCode::Char('r') if ctrl => {
-                self.options.root = self.initial.root.clone();
-                self.options.all = self.initial.all;
-                self.refresh()?;
+                self.refresh_scope(self.initial.root.clone(), self.initial.all)?
             }
             KeyCode::Char('a') if ctrl && !self.options.pdf => {
-                self.options.root = self.initial.root.clone();
-                self.options.all = true;
-                self.refresh()?;
+                self.refresh_scope(self.initial.root.clone(), true)?
             }
             KeyCode::Char('s') if ctrl && !self.options.pdf => {
-                self.options.root = PathBuf::from("/");
-                self.options.all = true;
-                self.refresh()?;
+                self.refresh_scope(PathBuf::from("/"), true)?
             }
-            KeyCode::Home if self.options.pdf && self.mode != Mode::Insert => self.selected = 0,
-            KeyCode::End if self.options.pdf && self.mode != Mode::Insert => {
+            KeyCode::Home if view.is_some() && self.mode != Mode::Insert => self.selected = 0,
+            KeyCode::End if view.is_some() && self.mode != Mode::Insert => {
                 self.selected = self.count().saturating_sub(1)
             }
-            _ if (!self.options.pdf || self.mode == Mode::Insert)
+            _ if (view.is_none() || self.mode == Mode::Insert)
                 && input::edit(&mut self.query, &mut self.cursor, key) =>
             {
                 self.update_query()
@@ -733,16 +776,14 @@ impl Picker {
         let area = frame.area();
         frame.render_widget(Block::default().style(base), area);
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
-        let footer_height = if self.options.pdf || self.options.recent {
+        let view = self.filename_view();
+        let menu_view = view.filter(|_| self.mode == Mode::Leader);
+        let footer_height = if view.is_some() || self.options.recent {
             2
         } else {
             3
         };
-        let (main, footer_area, menu) = leader::footer_layout(
-            inner,
-            footer_height + 1,
-            (self.mode == Mode::Leader).then_some(leader::View::Files),
-        );
+        let (main, footer_area, menu) = leader::footer_layout(inner, footer_height + 1, menu_view);
         let [status, footer] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(footer_area);
         let [heading, search, files] = Layout::vertical([
@@ -753,6 +794,8 @@ impl Picker {
         .areas(main);
         let title = if self.options.pdf {
             "Find a PDF"
+        } else if self.pdf_parent.is_some() {
+            "Browse all files"
         } else if self.options.recent {
             "Recent files"
         } else {
@@ -767,7 +810,7 @@ impl Picker {
             search,
             &self.query,
             self.cursor,
-            self.options.pdf.then_some(self.mode),
+            view.map(|_| self.mode),
             p.border,
             self.jump.is_none() && self.menu.is_none(),
         );
@@ -905,6 +948,16 @@ impl Picker {
                     "Space actions   / filter filenames   j/k move   Enter open PDF   Esc close\ngg/G first/last   Ctrl+D/U half page"
                 }
             }
+        } else if self.pdf_parent.is_some() {
+            match self.mode {
+                Mode::Insert => {
+                    "Type to find files   Tab mark   Enter copy files   Esc normal mode"
+                }
+                Mode::Leader => "Choose an action   Esc cancel",
+                _ => {
+                    "Space actions   / filter   j/k move   Tab mark   Enter copy files   Esc back to PDFs"
+                }
+            }
         } else {
             "Enter copy   Ctrl+O open   Ctrl+G drag   Ctrl+Y path   Tab select\nAlt+S jump   Ctrl+D/U half page   Ctrl+T sort   Ctrl+R refresh\nCtrl+A all files   Ctrl+S whole PC   Esc close"
         };
@@ -912,8 +965,8 @@ impl Picker {
             Paragraph::new(hints).style(Style::default().fg(p.muted)),
             footer,
         );
-        if let Some(menu) = menu {
-            leader::draw(frame, menu, leader::View::Files, p);
+        if let (Some(menu), Some(view)) = (menu, menu_view) {
+            leader::draw(frame, menu, view, p);
         }
         if let Some((path, selected)) = &self.menu {
             let popup = Rect::new(
@@ -1048,7 +1101,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                 Event::Paste(text)
                     if picker.jump.is_none()
                         && picker.menu.is_none()
-                        && (!picker.options.pdf || picker.mode == Mode::Insert) =>
+                        && (picker.filename_view().is_none() || picker.mode == Mode::Insert) =>
                 {
                     picker.insert(&text)
                 }

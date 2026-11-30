@@ -1,25 +1,28 @@
 # File and PDF picker
 
-Super+Alt+Z opens the file picker, and Super+Z opens the PDF picker. Both use a
-Ratatui interface backed by a local SQLite index. Cached filenames appear
-immediately while a background scan refreshes the results. Files are sorted
-newest first. Typing in either picker searches filenames and paths.
+**Super+Z** opens one picker for PDFs and other files. It starts on your PDFs
+in Vim normal mode. Cached filenames appear immediately while a background
+scan refreshes the list, with the newest files first.
 
-The PDF picker starts in Vim normal mode. Press **Space** to see the available
-actions in the lower-right corner, then **s** to search inside PDFs. Press **/**
-from normal mode to filter filenames. Content
-search starts in insert mode so you can immediately type a phrase such as
-`non-maximum supression`. Each match shows its page, filename and passage.
+- **/** filters the PDF filenames. **Enter** opens the selected PDF.
+- **Space s** searches inside PDFs. Type a phrase such as
+  `non-maximum supression` to see each matching page, filename and passage.
+- **Space c** copies the selected PDF as a file you can paste, including from
+  a content result. **Space y** copies its path as text.
+- **Space a** opens **Browse all files** in the same window. Type to filter by
+  name or path. Press **Enter** to copy the highlighted file, or mark several
+  with **Tab** and press **Enter** to copy them together. In normal mode,
+  **Space g** opens a drag card for the selection and **Space o** opens it.
 
 Press **Esc** to finish typing, **j/k** to preview the next or previous result,
 and **Enter** to open the page in Zathura. **gg/G** jump to the first or last
 result. **i** or **/** resumes editing. Spaces in insert mode are ordinary
 query characters.
 
-In normal mode, **Space** opens the commands for the current view, including
-**y** to copy the selected path. **Esc** dismisses the menu. From the content
-results, **Esc** returns to the filename list, preserving the
-filename query and selection. From the filename list, **Esc** closes the picker.
+In normal mode, **Space** shows the current view's actions in the lower-right
+corner. **Esc** dismisses the menu. From either content results or the
+all-files view, **Esc** in normal mode restores the original PDF list, filter
+and selection. **Esc** at the top level closes the picker.
 
 PDF content search runs inside the Rust picker. It streams passages into
 the fuzzy matcher as it reads documents and reuses the private cache in
@@ -35,7 +38,7 @@ picker closes the previous window.
 | Enter | Copy selected files, or open the selected PDF or page |
 | Tab / Shift+Tab | Select or deselect files |
 | Ctrl+D / Ctrl+U | Scroll half a page |
-| Space | Show PDF actions in normal mode |
+| Space | Show actions for the current view in normal mode |
 | Ctrl+G | Open a native drag card |
 | Ctrl+Y | Copy an absolute path |
 | Ctrl+R | Refresh the filename list |

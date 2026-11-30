@@ -1143,7 +1143,9 @@ Index maintenance:
 
 The picker shows cached results first, refreshes in the background on open,
 and refreshes every 30 seconds while open. Ctrl+R refreshes immediately.
-In PDF mode, Space opens the actions menu. Space then s searches PDF contents.
+In PDF mode, Space opens the actions menu. Space s searches PDF contents,
+Space c copies the selected PDF as an attachment, and Space a browses all files.
+In the all-files view, Tab marks files and Enter copies them for pasting.
 Use / to edit, Esc for normal mode, j/k to move and Enter to open the PDF.
 Esc in normal mode goes back one level.
 FILE_PICKER_INDEX overrides the SQLite cache path.

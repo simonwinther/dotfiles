@@ -53,17 +53,16 @@ impl Search {
         self.accept = false;
     }
 
-    fn selected(&self, copy_path: bool) -> Option<Exit> {
+    fn selected(&self, choice: Choice) -> Option<Exit> {
         let item = self
             .matcher
             .snapshot()
             .get_matched_item(self.selected as u32)?;
         Some(Exit::Selected(Selection {
             paths: vec![item.data.path.to_path_buf()],
-            action: if copy_path {
-                SelectionAction::Path
-            } else {
-                SelectionAction::OpenPdf(Some(item.data.page))
+            action: match choice {
+                Choice::Default => SelectionAction::OpenPdf(Some(item.data.page)),
+                Choice::Action(action) => action,
             },
         }))
     }
@@ -77,8 +76,10 @@ impl Search {
         }
         if self.mode == Mode::Leader {
             self.mode = Mode::Normal;
-            if leader::action(leader::View::Contents, key.code) == Some(leader::Action::CopyPath) {
-                return self.selected(true);
+            if let Some(leader::Action::Select(action)) =
+                leader::action(leader::View::Contents, key.code)
+            {
+                return self.selected(Choice::Action(action));
             }
             return None;
         }
@@ -89,7 +90,7 @@ impl Search {
             KeyCode::Esc => return Some(Exit::Back),
             KeyCode::Char('f') if ctrl => self.selected = (self.selected + self.rows).min(last),
             KeyCode::Char('b') if ctrl => self.selected = self.selected.saturating_sub(self.rows),
-            KeyCode::Enter if !matching => return self.selected(false),
+            KeyCode::Enter if !matching => return self.selected(Choice::Default),
             KeyCode::Enter => self.accept = true,
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(last),
@@ -302,7 +303,7 @@ pub(super) fn pick(
         redraw |= status.changed | search.preview.poll();
         if search.accept && !status.running {
             search.accept = false;
-            if let Some(exit) = search.selected(false) {
+            if let Some(exit) = search.selected(Choice::Default) {
                 return Ok(exit);
             }
         }

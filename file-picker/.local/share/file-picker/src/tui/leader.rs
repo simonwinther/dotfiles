@@ -1,5 +1,5 @@
 //! Space-prefixed PDF picker commands and their on-screen menu.
-use super::Palette;
+use super::{Palette, SelectionAction};
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
@@ -11,14 +11,18 @@ use ratatui::{
 
 #[derive(Clone, Copy)]
 pub(super) enum View {
-    Files,
+    PdfFiles,
+    AllFiles,
     Contents,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Contents,
-    CopyPath,
+    BrowseAll,
+    Select(SelectionAction),
+    IncludeHidden,
+    WholeComputer,
     Refresh,
     Sort,
 }
@@ -29,13 +33,27 @@ impl View {
     fn bindings(self) -> &'static [Binding] {
         use Action::*;
         match self {
-            Self::Files => &[
+            Self::PdfFiles => &[
                 ('s', "Search contents", Contents),
-                ('y', "Copy path", CopyPath),
+                ('a', "Browse all files", BrowseAll),
+                ('c', "Copy PDF", Select(SelectionAction::Copy)),
+                ('y', "Copy path", Select(SelectionAction::Path)),
                 ('r', "Refresh", Refresh),
                 ('t', "Change sort", Sort),
             ],
-            Self::Contents => &[('y', "Copy path", CopyPath)],
+            Self::Contents => &[
+                ('c', "Copy PDF", Select(SelectionAction::Copy)),
+                ('y', "Copy path", Select(SelectionAction::Path)),
+            ],
+            Self::AllFiles => &[
+                ('o', "Open selection", Select(SelectionAction::Open)),
+                ('g', "Drag selection", Select(SelectionAction::Drag)),
+                ('y', "Copy path", Select(SelectionAction::Path)),
+                ('r', "Refresh scope", Refresh),
+                ('t', "Change sort", Sort),
+                ('h', "Include hidden files", IncludeHidden),
+                ('w', "Search whole PC", WholeComputer),
+            ],
         }
     }
 }
@@ -106,7 +124,10 @@ pub(super) fn draw(frame: &mut Frame, popup: Rect, view: View, palette: Palette)
     let content = if popup.height >= 3 && popup.width >= 5 {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .title(" PDF actions ")
+            .title(match view {
+                View::AllFiles => " File actions ",
+                _ => " PDF actions ",
+            })
             .border_style(Style::default().fg(palette.border))
             .title_style(accent)
             .style(base);
@@ -155,15 +176,23 @@ mod tests {
     #[test]
     fn menu_lists_only_commands_available_in_the_current_view() {
         assert_eq!(
-            action(View::Files, KeyCode::Char('s')),
+            action(View::PdfFiles, KeyCode::Char('s')),
             Some(Action::Contents)
         );
-        for view in [View::Files, View::Contents] {
+        for view in [View::PdfFiles, View::Contents] {
             for key in ['f', '/', 'o', 'q'] {
                 assert_eq!(action(view, KeyCode::Char(key)), None);
             }
         }
         assert_eq!(action(View::Contents, KeyCode::Char('r')), None);
+        assert_eq!(
+            action(View::PdfFiles, KeyCode::Char('a')),
+            Some(Action::BrowseAll)
+        );
+        assert_eq!(
+            action(View::AllFiles, KeyCode::Char('g')),
+            Some(Action::Select(SelectionAction::Drag))
+        );
         let palette = Palette {
             bg: Color::Black,
             fg: Color::White,
@@ -172,7 +201,7 @@ mod tests {
             selected: Color::DarkGray,
             border: Color::Gray,
         };
-        for view in [View::Files, View::Contents] {
+        for view in [View::PdfFiles, View::Contents, View::AllFiles] {
             let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
             let bounds = Rect::new(2, 1, 36, 10);
             let (main, text, popup) = footer_layout(bounds, 2, Some(view));

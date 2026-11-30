@@ -73,7 +73,7 @@ hl.bind(
 	{ description = "From iPhone" }
 )
 
--- Use SUPER+ALT+Z for file search; leave SUPER+R unassigned.
+-- Leave SUPER+R unassigned.
 hl.unbind("SUPER + R")
 
 -- This one is amazing.
@@ -288,16 +288,9 @@ hl.bind("SUPER + N", hl.dsp.exec_cmd("desktop-bar --menu notifications"), { desc
 -- TERMINAL PICKERS AND GLOBAL UTILITIES
 -- =============================================================================
 
--- Keep the familiar PDF opener on SUPER+Z; use ALT for copying/dragging files.
 hl.unbind("SUPER + Z")
-hl.unbind("SUPER + ALT + Z")
 hl.bind(
 	"SUPER + Z",
 	require("file-picker").show_pdf,
-	{ description = "Open a PDF" }
-)
-hl.bind(
-	"SUPER + ALT + Z",
-	require("file-picker").show,
-	{ description = "Copy or drag a file" }
+	{ description = "Search PDFs and browse files" }
 )
