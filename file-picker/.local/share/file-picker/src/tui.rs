@@ -585,15 +585,12 @@ impl Picker {
                 Some(leader::Action::Contents) => {
                     return Ok(Some(PickerExit::SearchPdfContents(self.query.clone())));
                 }
-                Some(leader::Action::Edit) => self.mode = Mode::Insert,
-                Some(leader::Action::Open) => self.pending = Some(Choice::Default),
                 Some(leader::Action::CopyPath) => {
                     self.pending = Some(Choice::Action(SelectionAction::Path))
                 }
                 Some(leader::Action::Refresh) => self.refresh()?,
                 Some(leader::Action::Sort) => self.toggle_sort()?,
-                Some(leader::Action::Close) => return Ok(Some(PickerExit::Closed)),
-                Some(leader::Action::Files) | None => {}
+                None => {}
             }
             return Ok(None);
         }
@@ -741,14 +738,19 @@ impl Picker {
         } else {
             3
         };
-        let [heading, search, files, status, footer] = Layout::vertical([
+        let (main, footer_area, menu) = leader::footer_layout(
+            inner,
+            footer_height + 1,
+            (self.mode == Mode::Leader).then_some(leader::View::Files),
+        );
+        let [status, footer] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(footer_area);
+        let [heading, search, files] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(3),
             Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(footer_height),
         ])
-        .areas(inner);
+        .areas(main);
         let title = if self.options.pdf {
             "Find a PDF"
         } else if self.options.recent {
@@ -910,8 +912,8 @@ impl Picker {
             Paragraph::new(hints).style(Style::default().fg(p.muted)),
             footer,
         );
-        if self.mode == Mode::Leader {
-            leader::draw(frame, files, leader::View::Files, p);
+        if let Some(menu) = menu {
+            leader::draw(frame, menu, leader::View::Files, p);
         }
         if let Some((path, selected)) = &self.menu {
             let popup = Rect::new(

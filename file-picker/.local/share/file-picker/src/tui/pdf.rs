@@ -77,14 +77,8 @@ impl Search {
         }
         if self.mode == Mode::Leader {
             self.mode = Mode::Normal;
-            match leader::action(leader::View::Contents, key.code) {
-                Some(leader::Action::Edit) => self.mode = Mode::Insert,
-                Some(leader::Action::Files) => return Some(Exit::Back),
-                Some(leader::Action::Open) if !matching => return self.selected(false),
-                Some(leader::Action::Open) => self.accept = true,
-                Some(leader::Action::CopyPath) => return self.selected(true),
-                Some(leader::Action::Close) => return Some(Exit::Closed),
-                _ => {}
+            if leader::action(leader::View::Contents, key.code) == Some(leader::Action::CopyPath) {
+                return self.selected(true);
             }
             return None;
         }
@@ -130,14 +124,19 @@ impl Search {
         let muted = Style::default().fg(palette.muted);
         frame.render_widget(Block::default().style(base), area);
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
-        let [title, query, body, status, footer] = Layout::vertical([
+        let (main, footer_area, menu) = leader::footer_layout(
+            inner,
+            2,
+            (self.mode == Mode::Leader).then_some(leader::View::Contents),
+        );
+        let [status, footer] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(footer_area);
+        let [title, query, body] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(3),
             Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
         ])
-        .areas(inner);
+        .areas(main);
         frame.render_widget(Paragraph::new("Search PDF contents").style(accent), title);
         input::draw_query(
             frame,
@@ -215,8 +214,8 @@ impl Search {
                 list,
             );
         }
-        if self.mode == Mode::Leader {
-            leader::draw(frame, list, leader::View::Contents, palette);
+        if let Some(menu) = menu {
+            leader::draw(frame, menu, leader::View::Contents, palette);
         }
         let current = snapshot.get_matched_item(self.selected as u32);
         let page = current.map(|item| (item.data.path.as_ref(), item.data.page));

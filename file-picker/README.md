@@ -6,7 +6,8 @@ immediately while a background scan refreshes the results. Files are sorted
 newest first. Typing in either picker searches filenames and paths.
 
 The PDF picker starts in Vim normal mode. Press **Space** to see the available
-actions, then **s** to search inside PDFs or **f** to filter filenames. Content
+actions in the lower-right corner, then **s** to search inside PDFs. Press **/**
+from normal mode to filter filenames. Content
 search starts in insert mode so you can immediately type a phrase such as
 `non-maximum supression`. Each match shows its page, filename and passage.
 
@@ -17,7 +18,7 @@ query characters.
 
 In normal mode, **Space** opens the commands for the current view, including
 **y** to copy the selected path. **Esc** dismisses the menu. From the content
-results, **Esc** or **Space f** returns to the filename list, preserving the
+results, **Esc** returns to the filename list, preserving the
 filename query and selection. From the filename list, **Esc** closes the picker.
 
 PDF content search runs inside the Rust picker. It streams passages into
