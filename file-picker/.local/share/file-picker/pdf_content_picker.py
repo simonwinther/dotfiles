@@ -101,7 +101,7 @@ def write_passages(root, all_files):
             continue
         passages = cached_passages(db, path)
         if passages:
-            sys.stdout.buffer.write(passages)
+            sys.stdout.buffer.write(passages.replace(b"\n", b"\0"))
             sys.stdout.buffer.flush()
     if db is not None:
         db.close()
@@ -127,13 +127,18 @@ def main():
     preview = [sys.executable, str(Path(__file__).with_name("pdf_page_preview.py"))]
     # fzf owns the producer process group and cancels extraction when the picker closes.
     env = {**os.environ, "FZF_DEFAULT_COMMAND": shlex.join(source), "SHELL": "sh"}
+    # Kitty image IDs are encoded in the placeholder text's foreground color.
+    # fzf's monochrome mode would erase those IDs before Ghostty receives them.
+    env.pop("NO_COLOR", None)
     with open("/dev/tty", "rb") as terminal:
         picked = subprocess.run(
             [
                 "fzf",
                 "--layout=reverse",
                 "--delimiter=\t",
-                "--with-nth=3..",
+                "--read0",
+                "--with-nth={3}\n\t{4}",
+                "--tabstop=2",
                 "--nth=2..",
                 "--prompt=PDF text › ",
                 "--query",
@@ -142,7 +147,7 @@ def main():
                 "--header=↑↓ select  •  Enter open page  •  Esc close",
                 "--preview",
                 shlex.join(preview) + " {1} {2}",
-                "--preview-window=right,48%,<80(down,55%)",
+                "--preview-window=right,48%,noinfo,<32(down,65%,noinfo)",
                 "--info=inline-right",
             ],
             stdin=terminal,
