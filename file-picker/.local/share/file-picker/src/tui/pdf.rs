@@ -6,7 +6,7 @@ use crate::pdf_preview::PagePreview;
 pub(super) enum Exit {
     Back,
     Closed,
-    Open(PathBuf, u32),
+    Selected(Selection),
 }
 
 struct Search {
@@ -53,16 +53,39 @@ impl Search {
         self.accept = false;
     }
 
-    fn open_selected(&self) -> Option<Exit> {
+    fn selected(&self, copy_path: bool) -> Option<Exit> {
         let item = self
             .matcher
             .snapshot()
             .get_matched_item(self.selected as u32)?;
-        Some(Exit::Open(item.data.path.to_path_buf(), item.data.page))
+        Some(Exit::Selected(Selection {
+            paths: vec![item.data.path.to_path_buf()],
+            action: if copy_path {
+                SelectionAction::Path
+            } else {
+                SelectionAction::OpenPdf(Some(item.data.page))
+            },
+        }))
     }
 
     fn key(&mut self, key: KeyEvent, matching: bool) -> Option<Exit> {
         if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Some(Exit::Closed);
+        }
+        if self.mode == Mode::Leader {
+            self.mode = Mode::Normal;
+            match leader::action(leader::View::Contents, key.code) {
+                Some(leader::Action::Edit) => self.mode = Mode::Insert,
+                Some(leader::Action::Files) => return Some(Exit::Back),
+                Some(leader::Action::Open) if !matching => return self.selected(false),
+                Some(leader::Action::Open) => self.accept = true,
+                Some(leader::Action::CopyPath) => return self.selected(true),
+                Some(leader::Action::Close) => return Some(Exit::Closed),
+                _ => {}
+            }
             return None;
         }
         let key = self.mode.translate(key)?;
@@ -70,9 +93,9 @@ impl Search {
         let last = (self.matcher.snapshot().matched_item_count() as usize).saturating_sub(1);
         match key.code {
             KeyCode::Esc => return Some(Exit::Back),
-            KeyCode::Char('c') if ctrl => return Some(Exit::Closed),
-            KeyCode::Char('f') if ctrl => return Some(Exit::Back),
-            KeyCode::Enter if !matching => return self.open_selected(),
+            KeyCode::Char('f') if ctrl => self.selected = (self.selected + self.rows).min(last),
+            KeyCode::Char('b') if ctrl => self.selected = self.selected.saturating_sub(self.rows),
+            KeyCode::Enter if !matching => return self.selected(false),
             KeyCode::Enter => self.accept = true,
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(last),
@@ -192,6 +215,9 @@ impl Search {
                 list,
             );
         }
+        if self.mode == Mode::Leader {
+            leader::draw(frame, list, leader::View::Contents, palette);
+        }
         let current = snapshot.get_matched_item(self.selected as u32);
         let page = current.map(|item| (item.data.path.as_ref(), item.data.page));
         let label = page.map_or_else(
@@ -215,10 +241,10 @@ impl Search {
             .style(muted),
             status,
         );
-        let hints = if self.mode == Mode::Insert {
-            "Enter open page   Esc normal mode   Ctrl+F back to PDFs"
-        } else {
-            "j/k move   gg/G first/last   / or i edit   Enter open page   Esc back"
+        let hints = match self.mode {
+            Mode::Insert => "Type to search   Enter open page   Esc normal mode",
+            Mode::Leader => "Choose an action   Esc cancel",
+            _ => "Space actions   j/k move   gg/G first/last   / edit   Enter open page   Esc back",
         };
         frame.render_widget(Paragraph::new(hints).style(muted), footer);
     }
@@ -277,7 +303,7 @@ pub(super) fn pick(
         redraw |= status.changed | search.preview.poll();
         if search.accept && !status.running {
             search.accept = false;
-            if let Some(exit) = search.open_selected() {
+            if let Some(exit) = search.selected(false) {
                 return Ok(exit);
             }
         }

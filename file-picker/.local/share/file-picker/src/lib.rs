@@ -1143,8 +1143,9 @@ Index maintenance:
 
 The picker shows cached results first, refreshes in the background on open,
 and refreshes every 30 seconds while open. Ctrl+R refreshes immediately.
-In PDF mode, Ctrl+F searches page contents. Esc enters normal mode, j/k move,
-and / edits the query. Esc in normal mode goes back one level.
+In PDF mode, Space opens the actions menu. Space then s searches PDF contents.
+Use / to edit, Esc for normal mode, j/k to move and Enter to open the PDF.
+Esc in normal mode goes back one level.
 FILE_PICKER_INDEX overrides the SQLite cache path.
 Without an action, open the Ratatui picker in the current terminal.
 ";

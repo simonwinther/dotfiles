@@ -7,6 +7,7 @@ pub(super) enum Mode {
     Insert,
     Normal,
     PendingG,
+    Leader,
 }
 
 impl Mode {
@@ -40,6 +41,10 @@ impl Mode {
         key.code = match key.code {
             KeyCode::Char('i' | '/') => {
                 *self = Self::Insert;
+                return None;
+            }
+            KeyCode::Char(' ') => {
+                *self = Self::Leader;
                 return None;
             }
             KeyCode::Char('j') => KeyCode::Down,

@@ -1,5 +1,6 @@
 //! Disposable Ratatui picker. Scanning and fuzzy matching never run on the UI thread.
 mod input;
+mod leader;
 mod pdf;
 
 use crate::{
@@ -375,7 +376,11 @@ impl Picker {
             pending: None,
             error: None,
             palette: Palette::current(),
-            mode: Mode::Insert,
+            mode: if options.pdf {
+                Mode::Normal
+            } else {
+                Mode::Insert
+            },
         }
     }
 
@@ -399,6 +404,15 @@ impl Picker {
         }
         self.follow(Scan::start(&self.options)?);
         Ok(())
+    }
+
+    fn toggle_sort(&mut self) -> Result<()> {
+        self.options.sort = if self.options.sort == SortOrder::Name {
+            SortOrder::Recent
+        } else {
+            SortOrder::Name
+        };
+        self.refresh()
     }
 
     fn follow(&mut self, scan: Scan) {
@@ -565,6 +579,24 @@ impl Picker {
         if ctrl && key.code == KeyCode::Char('c') {
             return Ok(Some(PickerExit::Closed));
         }
+        if self.mode == Mode::Leader {
+            self.mode = Mode::Normal;
+            match leader::action(leader::View::Files, key.code) {
+                Some(leader::Action::Contents) => {
+                    return Ok(Some(PickerExit::SearchPdfContents(self.query.clone())));
+                }
+                Some(leader::Action::Edit) => self.mode = Mode::Insert,
+                Some(leader::Action::Open) => self.pending = Some(Choice::Default),
+                Some(leader::Action::CopyPath) => {
+                    self.pending = Some(Choice::Action(SelectionAction::Path))
+                }
+                Some(leader::Action::Refresh) => self.refresh()?,
+                Some(leader::Action::Sort) => self.toggle_sort()?,
+                Some(leader::Action::Close) => return Ok(Some(PickerExit::Closed)),
+                Some(leader::Action::Files) | None => {}
+            }
+            return Ok(None);
+        }
         if self.options.pdf && key.code == KeyCode::Esc && self.jump.take().is_some() {
             return Ok(None);
         }
@@ -634,9 +666,8 @@ impl Picker {
             KeyCode::PageUp => self.move_by(-(self.rows as isize)),
             KeyCode::Tab => self.toggle(false),
             KeyCode::BackTab => self.toggle(true),
-            KeyCode::Char('f') if ctrl && self.options.pdf => {
-                return Ok(Some(PickerExit::SearchPdfContents(self.query.clone())));
-            }
+            KeyCode::Char('f') if ctrl && self.options.pdf => self.move_by(self.rows as isize),
+            KeyCode::Char('b') if ctrl && self.options.pdf => self.move_by(-(self.rows as isize)),
             KeyCode::Char('d') if ctrl => self.move_by((self.rows / 2).max(1) as isize),
             KeyCode::Char('u') if ctrl => self.move_by(-((self.rows / 2).max(1) as isize)),
             KeyCode::Char('n') if ctrl => self.move_by(1),
@@ -650,14 +681,7 @@ impl Picker {
             KeyCode::Char('y') if ctrl => {
                 self.pending = Some(Choice::Action(SelectionAction::Path))
             }
-            KeyCode::Char('t') if ctrl => {
-                self.options.sort = if self.options.sort == SortOrder::Name {
-                    SortOrder::Recent
-                } else {
-                    SortOrder::Name
-                };
-                self.refresh()?;
-            }
+            KeyCode::Char('t') if ctrl => self.toggle_sort()?,
             KeyCode::Char('r') if ctrl => {
                 self.options.root = self.initial.root.clone();
                 self.options.all = self.initial.all;
@@ -873,9 +897,10 @@ impl Picker {
             "Enter choose action   Alt+S jump   Ctrl+D/U half page\nCtrl+T sort   Ctrl+R refresh   Esc close"
         } else if self.options.pdf {
             match self.mode {
-                Mode::Insert => "Ctrl+F search contents   Enter open PDF   Esc normal mode",
+                Mode::Insert => "Type to filter   Enter open PDF   Esc normal mode",
+                Mode::Leader => "Choose an action   Esc cancel",
                 _ => {
-                    "j/k move   gg/G first/last   / or i edit   Ctrl+F search contents\nCtrl+D/U half page   Enter open PDF   Esc close"
+                    "Space actions   / filter filenames   j/k move   Enter open PDF   Esc close\ngg/G first/last   Ctrl+D/U half page"
                 }
             }
         } else {
@@ -885,6 +910,9 @@ impl Picker {
             Paragraph::new(hints).style(Style::default().fg(p.muted)),
             footer,
         );
+        if self.mode == Mode::Leader {
+            leader::draw(frame, files, leader::View::Files, p);
+        }
         if let Some((path, selected)) = &self.menu {
             let popup = Rect::new(
                 area.x + area.width.saturating_sub(64) / 2,
@@ -940,12 +968,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                 match pdf::pick(terminal, &picker.options, query, picker.palette) {
                     Ok(pdf::Exit::Back) => picker.mode = Mode::Normal,
                     Ok(pdf::Exit::Closed) => return Ok(None),
-                    Ok(pdf::Exit::Open(path, page)) => {
-                        return Ok(Some(Selection {
-                            paths: vec![path],
-                            action: SelectionAction::OpenPdf(Some(page)),
-                        }));
-                    }
+                    Ok(pdf::Exit::Selected(selection)) => return Ok(Some(selection)),
                     Err(error) => picker.error = Some(error.to_string()),
                 }
                 redraw = true;
@@ -1105,12 +1128,17 @@ mod tests {
     #[test]
     fn content_search_carries_query_without_waiting_for_filename_results() {
         let mut picker = Picker::new(&Options::parse([]).unwrap());
-        let shortcut = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
-        assert!(picker.key(shortcut).unwrap().is_none());
         picker.options.pdf = true;
         picker.insert("non-maximum supression");
+        picker.mode = Mode::Normal;
+        assert!(
+            picker
+                .key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(
-            picker.key(shortcut).unwrap(),
+            picker.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)).unwrap(),
             Some(PickerExit::SearchPdfContents(query)) if query == "non-maximum supression"
         ));
     }

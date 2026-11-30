@@ -5,16 +5,20 @@ Ratatui interface backed by a local SQLite index. Cached filenames appear
 immediately while a background scan refreshes the results. Files are sorted
 newest first. Typing in either picker searches filenames and paths.
 
-In the PDF picker, type to search filenames. **Ctrl+F** searches the text
-inside the PDFs in the same directory tree. Try `non-maximum supression`.
-Each match shows its page, filename and passage. Moving the selection previews
-that page. **Enter** opens it in Zathura.
+The PDF picker starts in Vim normal mode. Press **Space** to see the available
+actions, then **s** to search inside PDFs or **f** to filter filenames. Content
+search starts in insert mode so you can immediately type a phrase such as
+`non-maximum supression`. Each match shows its page, filename and passage.
 
-Both PDF views start in insert mode. **Esc** enters normal mode and keeps the
-query. Press **j/k** to move, **gg/G** to jump to the first or last result, and
-**i** or **/** to edit again. From normal mode, **Esc** or **q** returns from
-content search to your filename list. One more closes the window. **Ctrl+F**
-also takes you straight back to the filenames while typing.
+Press **Esc** to finish typing, **j/k** to preview the next or previous result,
+and **Enter** to open the page in Zathura. **gg/G** jump to the first or last
+result. **i** or **/** resumes editing. Spaces in insert mode are ordinary
+query characters.
+
+In normal mode, **Space** opens the commands for the current view, including
+**y** to copy the selected path. **Esc** dismisses the menu. From the content
+results, **Esc** or **Space f** returns to the filename list, preserving the
+filename query and selection. From the filename list, **Esc** closes the picker.
 
 PDF content search runs inside the Rust picker. It streams passages into
 the fuzzy matcher as it reads documents and reuses the private cache in
@@ -30,7 +34,7 @@ picker closes the previous window.
 | Enter | Copy selected files, or open the selected PDF or page |
 | Tab / Shift+Tab | Select or deselect files |
 | Ctrl+D / Ctrl+U | Scroll half a page |
-| Ctrl+F | Switch between PDF filenames and contents |
+| Space | Show PDF actions in normal mode |
 | Ctrl+G | Open a native drag card |
 | Ctrl+Y | Copy an absolute path |
 | Ctrl+R | Refresh the filename list |
