@@ -14,6 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub mod index;
+mod pdf_passages;
+mod pdf_preview;
 mod tui;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -79,6 +81,7 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Pick,
+    PdfContents(String),
     List,
     Copy(Vec<PathBuf>),
     Path(Vec<PathBuf>),
@@ -167,6 +170,7 @@ impl Options {
                 Some("--version" | "-V") => options.action = Action::Version,
                 Some(
                     "--list"
+                    | "--pdf-contents"
                     | "--latest-download"
                     | "--window"
                     | "--copy"
@@ -186,6 +190,10 @@ impl Options {
                     }
                     options.action = match arg.to_str().unwrap() {
                         "--list" => Action::List,
+                        "--pdf-contents" => {
+                            options.pdf = true;
+                            Action::PdfContents(String::new())
+                        }
                         "--latest-download" => Action::LatestDownload,
                         "--window" => Action::Window,
                         "--prepare-terminal" => Action::PrepareTerminal,
@@ -212,6 +220,25 @@ impl Options {
                             }
                         }
                     };
+                }
+                Some("--query") if let Action::PdfContents(query) = &mut options.action => {
+                    i += 1;
+                    *query = args
+                        .get(i)
+                        .and_then(|s| s.to_str())
+                        .ok_or("--query requires text")?
+                        .to_owned();
+                }
+                Some(value)
+                    if let Some(text) = value.strip_prefix("--query=")
+                        && let Action::PdfContents(query) = &mut options.action =>
+                {
+                    *query = text.to_owned()
+                }
+                _ if matches!(options.action, Action::PdfContents(_))
+                    && !arg.as_bytes().starts_with(b"-") =>
+                {
+                    options.root = PathBuf::from(arg);
                 }
                 _ => return Err(format!("Unknown argument: {}", arg.to_string_lossy()).into()),
             }
@@ -745,20 +772,12 @@ fn scan_args(command: &mut Command, options: &Options, action: &str) {
 }
 
 pub fn pick(options: &Options) -> Result<()> {
-    let selection = match tui::pick(options)? {
-        tui::PickerExit::Closed => return Ok(()),
-        tui::PickerExit::SearchPdfContents(query) => {
-            let mut command = Command::new("pdf-content-picker");
-            if options.all {
-                command.arg("--all");
-            }
-            let error = command
-                .arg(format!("--query={query}"))
-                .arg(&options.root)
-                .exec();
-            return Err(format!("Could not start pdf-content-picker: {error}").into());
-        }
-        tui::PickerExit::Selected(selection) => selection,
+    let initial_query = match &options.action {
+        Action::PdfContents(query) => Some(query.as_str()),
+        _ => None,
+    };
+    let Some(selection) = tui::pick(options, initial_query)? else {
+        return Ok(());
     };
     let paths = checked_files(selection.paths)?;
     match selection.action {
@@ -768,10 +787,15 @@ pub fn pick(options: &Options) -> Result<()> {
             detached(Command::new(drag_binary()?).args(paths)).spawn()?;
             Ok(())
         }
-        tui::SelectionAction::Open | tui::SelectionAction::OpenPdf => {
+        tui::SelectionAction::Open | tui::SelectionAction::OpenPdf(_) => {
             for path in paths {
-                if selection.action == tui::SelectionAction::OpenPdf {
-                    detached(Command::new("zathura").arg("--fork").arg(path)).spawn()?;
+                if let tui::SelectionAction::OpenPdf(page) = selection.action {
+                    let mut viewer = Command::new("zathura");
+                    viewer.arg("--fork");
+                    if let Some(page) = page {
+                        viewer.arg(format!("--page={page}"));
+                    }
+                    detached(viewer.arg(path)).spawn()?;
                 } else {
                     detached(Command::new("xdg-open").arg(path)).spawn()?;
                 }
@@ -1098,6 +1122,7 @@ pub const HELP: &str = "File picker (Ratatui + SQLite)
 Usage: file-picker [--root DIRECTORY] [--all] [--pdf | --recent] [--sort recent|name|none] [ACTION]
 
 Actions:
+  --pdf-contents        Start in PDF content search (optional --query TEXT)
   --list                Live scan; stream NUL-delimited file paths
   --cached-list         Read cached paths without scanning
   --copy FILE...        Copy files as attachments
@@ -1118,7 +1143,8 @@ Index maintenance:
 
 The picker shows cached results first, refreshes in the background on open,
 and refreshes every 30 seconds while open. Ctrl+R refreshes immediately.
-In PDF mode, Ctrl+F searches PDF page contents in the same directory tree.
+In PDF mode, Ctrl+F searches page contents. Esc enters normal mode, j/k move,
+and / edits the query. Esc in normal mode goes back one level.
 FILE_PICKER_INDEX overrides the SQLite cache path.
 Without an action, open the Ratatui picker in the current terminal.
 ";

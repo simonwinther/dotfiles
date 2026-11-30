@@ -9,7 +9,7 @@ use std::process::{Command, ExitCode};
 fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     match &options.action {
-        Action::Pick => file_picker::pick(&options),
+        Action::Pick | Action::PdfContents(_) => file_picker::pick(&options),
         Action::List => finished_when_reader_closes(file_picker::list_files(&options)),
         Action::CachedList => finished_when_reader_closes(file_picker::index::list(&options)),
         Action::IndexUpdate => file_picker::index::update(&options, true),

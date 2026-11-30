@@ -5,34 +5,39 @@ Ratatui interface backed by a local SQLite index. Cached filenames appear
 immediately while a background scan refreshes the results. Files are sorted
 newest first. Typing in either picker searches filenames and paths.
 
-In the PDF picker, press **Ctrl+F** to search inside all PDFs under the current
-root. Type a phrase such as `non-maximum supression`. Fuzzy matching works on
-passages of extracted text and includes phrases wrapped across lines. Results
-appear as documents are read and show the filename, page, and passage. Move
-with the arrow keys to preview each page, then press Enter to open it at that
-page in Zathura. The first search extracts text as you browse. Later searches reuse passages
-from a private cache under `$XDG_CACHE_HOME/file-picker` (normally
-`~/.cache/file-picker`) and re-read changed PDFs. Image-only scans need an OCR
-text layer to be searchable.
+In the PDF picker, type to search filenames. **Ctrl+F** searches the text
+inside the PDFs in the same directory tree. Try `non-maximum supression`.
+Each match shows its page, filename and passage. Moving the selection previews
+that page. **Enter** opens it in Zathura.
+
+Both PDF views start in insert mode. **Esc** enters normal mode and keeps the
+query. Press **j/k** to move, **gg/G** to jump to the first or last result, and
+**i** or **/** to edit again. From normal mode, **Esc** or **q** returns from
+content search to your filename list. One more closes the window. **Ctrl+F**
+also takes you straight back to the filenames while typing.
+
+PDF content search runs inside the Rust picker. It streams passages into
+the fuzzy matcher as it reads documents and reuses the private cache in
+`$XDG_CACHE_HOME/file-picker` (normally `~/.cache/file-picker`). Changed
+PDFs are read again. Image-only scans need an OCR text layer.
 
 The picker opens a disposable floating terminal on the current workspace.
-Selecting a file or pressing Escape closes the window. A shared terminal host
-prepares fonts and GTK at login without creating hidden windows or reserving
-workspaces. Opening another mode closes the previous picker.
+A shared terminal host prepares fonts and GTK at login. Opening another
+picker closes the previous window.
 
 | Key | Action |
 | --- | --- |
-| Enter | Copy selected files, or open the selected PDF |
+| Enter | Copy selected files, or open the selected PDF or page |
 | Tab / Shift+Tab | Select or deselect files |
 | Ctrl+D / Ctrl+U | Scroll half a page |
-| Ctrl+F | Search PDF contents (PDF picker) |
+| Ctrl+F | Switch between PDF filenames and contents |
 | Ctrl+G | Open a native drag card |
 | Ctrl+Y | Copy an absolute path |
-| Ctrl+R | Refresh the current scope |
+| Ctrl+R | Refresh the filename list |
 | Ctrl+T | Switch between newest-first and name order |
-| Ctrl+A | Include dependency, build, and cache directories |
-| Ctrl+S | Search readable files across the computer |
-| Escape | Close the picker |
+| Ctrl+A | Include dependency, build, and cache directories in file search |
+| Ctrl+S | Search readable files across the computer in file search |
+| Escape | Close the file picker or step back in the PDF picker |
 
 The drag card remains available across workspaces and closes after a successful
 drop. Its palette and the picker palette follow the desktop appearance.
@@ -45,8 +50,8 @@ On other distributions, Stow owns the file-picker and Hyprland configuration.
 The portable build launcher uses the shared Rust build helper and keeps its
 source snapshot, compiler output, and executables in the local cache. Runtime
 requirements include SQLite, fd, Ghostty, clipboard tools, and Zathura for PDFs.
-PDF content search uses Python 3, fzf, and Poppler utilities. Ghostty uses
-kitten for graphical page previews. Other terminals can show page text.
+PDF content search requires the Poppler utilities `pdftotext` and `pdftoppm`.
+Ghostty and Kitty display a page image. Other terminals show the page text.
 The drag helper also requires GTK 4.
 
 Index maintenance can refresh, inspect, remove cached paths, or clear a scope.

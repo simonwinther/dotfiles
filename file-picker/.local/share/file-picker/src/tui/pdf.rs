@@ -1,0 +1,323 @@
+//! PDF passage search in the same terminal as the filename picker.
+use super::*;
+use crate::pdf_passages::{Passage, PassageScan};
+use crate::pdf_preview::PagePreview;
+
+pub(super) enum Exit {
+    Back,
+    Closed,
+    Open(PathBuf, u32),
+}
+
+struct Search {
+    matcher: Nucleo<Passage>,
+    highlighter: Matcher,
+    query: String,
+    cursor: usize,
+    mode: Mode,
+    selected: usize,
+    offset: usize,
+    rows: usize,
+    preview: PagePreview,
+    accept: bool,
+}
+
+impl Search {
+    fn new(query: String) -> Self {
+        let mut search = Self {
+            matcher: Nucleo::new(Config::DEFAULT, Arc::new(|| {}), Some(2), 1),
+            highlighter: Matcher::new(Config::DEFAULT),
+            cursor: query.len(),
+            query,
+            mode: Mode::Insert,
+            selected: 0,
+            offset: 0,
+            rows: 1,
+            preview: PagePreview::new(),
+            accept: false,
+        };
+        search.reparse();
+        search
+    }
+
+    fn reparse(&mut self) {
+        self.matcher.pattern.reparse(
+            0,
+            &self.query,
+            CaseMatching::Smart,
+            Normalization::Smart,
+            false,
+        );
+        self.selected = 0;
+        self.offset = 0;
+        self.accept = false;
+    }
+
+    fn open_selected(&self) -> Option<Exit> {
+        let item = self
+            .matcher
+            .snapshot()
+            .get_matched_item(self.selected as u32)?;
+        Some(Exit::Open(item.data.path.to_path_buf(), item.data.page))
+    }
+
+    fn key(&mut self, key: KeyEvent, matching: bool) -> Option<Exit> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let key = self.mode.translate(key)?;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let last = (self.matcher.snapshot().matched_item_count() as usize).saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => return Some(Exit::Back),
+            KeyCode::Char('c') if ctrl => return Some(Exit::Closed),
+            KeyCode::Char('f') if ctrl => return Some(Exit::Back),
+            KeyCode::Enter if !matching => return self.open_selected(),
+            KeyCode::Enter => self.accept = true,
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => self.selected = (self.selected + 1).min(last),
+            KeyCode::Char('n') if ctrl => self.selected = (self.selected + 1).min(last),
+            KeyCode::Char('p') if ctrl => self.selected = self.selected.saturating_sub(1),
+            KeyCode::PageUp => self.selected = self.selected.saturating_sub(self.rows),
+            KeyCode::PageDown => self.selected = (self.selected + self.rows).min(last),
+            KeyCode::Char('d') if ctrl => {
+                self.selected = (self.selected + (self.rows / 2).max(1)).min(last)
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.selected = self.selected.saturating_sub((self.rows / 2).max(1))
+            }
+            KeyCode::Home if self.mode != Mode::Insert => self.selected = 0,
+            KeyCode::End if self.mode != Mode::Insert => self.selected = last,
+            _ if self.mode == Mode::Insert
+                && input::edit(&mut self.query, &mut self.cursor, key) =>
+            {
+                self.reparse()
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn draw(&mut self, frame: &mut Frame, palette: Palette, indexing: bool) {
+        let area = frame.area();
+        let base = Style::default().fg(palette.fg).bg(palette.bg);
+        let accent = Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(palette.muted);
+        frame.render_widget(Block::default().style(base), area);
+        let inner = area.inner(ratatui::layout::Margin::new(2, 1));
+        let [title, query, body, status, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        frame.render_widget(Paragraph::new("Search PDF contents").style(accent), title);
+        input::draw_query(
+            frame,
+            query,
+            &self.query,
+            self.cursor,
+            Some(self.mode),
+            palette.border,
+            true,
+        );
+        let panes = [Constraint::Percentage(48), Constraint::Percentage(52)];
+        let [list, preview] = if body.width < 66 {
+            Layout::vertical(panes).areas(body)
+        } else {
+            Layout::horizontal(panes).areas(body)
+        };
+        let snapshot = self.matcher.snapshot();
+        let count = snapshot.matched_item_count() as usize;
+        self.rows = (usize::from(list.height) / 2).max(1);
+        self.selected = self.selected.min(count.saturating_sub(1));
+        self.offset = self
+            .offset
+            .clamp((self.selected + 1).saturating_sub(self.rows), self.selected);
+        let items = snapshot
+            .matched_items(self.offset as u32..(self.offset + self.rows).min(count) as u32)
+            .map(|item| {
+                let mut indices = Vec::new();
+                snapshot.pattern().column_pattern(0).indices(
+                    item.matcher_columns[0].slice(..),
+                    &mut self.highlighter,
+                    &mut indices,
+                );
+                indices.sort_unstable();
+                indices.dedup();
+                let file = item
+                    .data
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let name: String = file
+                    .chars()
+                    .map(|c| if c.is_control() { '�' } else { c })
+                    .collect();
+                ListItem::new(vec![
+                    Line::from(format!("p. {}  {name}", item.data.page)),
+                    snippet(
+                        &item.data.text,
+                        &indices,
+                        usize::from(list.width.saturating_sub(2)),
+                        muted,
+                        accent,
+                    ),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let mut state =
+            ListState::default().with_selected((count > 0).then_some(self.selected - self.offset));
+        frame.render_stateful_widget(
+            List::new(items)
+                .highlight_symbol("› ")
+                .highlight_spacing(HighlightSpacing::Always)
+                .highlight_style(Style::default().bg(palette.selected)),
+            list,
+            &mut state,
+        );
+        if count == 0 {
+            frame.render_widget(
+                Paragraph::new(if indexing {
+                    "Reading PDFs…"
+                } else {
+                    "No matching passages"
+                })
+                .style(muted),
+                list,
+            );
+        }
+        let current = snapshot.get_matched_item(self.selected as u32);
+        let page = current.map(|item| (item.data.path.as_ref(), item.data.page));
+        let label = page.map_or_else(
+            || " Page ".into(),
+            |(path, n)| format!(" p. {n}  {} ", display_path(path)),
+        );
+        let border = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(label)
+            .border_style(Style::default().fg(palette.border));
+        let page_area = border.inner(preview);
+        frame.render_widget(border, preview);
+        self.preview.update(page, page_area);
+        self.preview.draw(frame, page_area);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{count} / {} passages{}",
+                snapshot.item_count(),
+                if indexing { " · reading PDFs…" } else { "" }
+            ))
+            .style(muted),
+            status,
+        );
+        let hints = if self.mode == Mode::Insert {
+            "Enter open page   Esc normal mode   Ctrl+F back to PDFs"
+        } else {
+            "j/k move   gg/G first/last   / or i edit   Enter open page   Esc back"
+        };
+        frame.render_widget(Paragraph::new(hints).style(muted), footer);
+    }
+}
+
+fn snippet<'a>(
+    text: &'a str,
+    indices: &[u32],
+    width: usize,
+    muted: Style,
+    accent: Style,
+) -> Line<'a> {
+    // Keep a few words before the first hit, even deep inside a paragraph.
+    let start = indices
+        .first()
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub((width / 4) as u32) as usize;
+    let mut spans = Vec::new();
+    let mut remaining = width;
+    if start > 0 {
+        spans.push(Span::styled("…", muted));
+        remaining = remaining.saturating_sub(1);
+    }
+    for (i, g) in text.graphemes(true).enumerate().skip(start) {
+        if g.width() > remaining {
+            break;
+        }
+        remaining -= g.width();
+        let style = if indices.binary_search(&(i as u32)).is_ok() {
+            accent
+        } else {
+            muted
+        };
+        spans.push(Span::styled(g, style));
+    }
+    Line::from(spans)
+}
+
+pub(super) fn pick(
+    terminal: &mut ratatui::DefaultTerminal,
+    options: &Options,
+    query: String,
+    palette: Palette,
+) -> Result<Exit> {
+    let mut search = Search::new(query);
+    let mut scan = PassageScan::start(options, search.matcher.injector())?;
+    let mut indexing = true;
+    let mut redraw = true;
+    loop {
+        if indexing && scan.poll()? {
+            indexing = false;
+            redraw = true;
+        }
+        let status = search.matcher.tick(2);
+        redraw |= status.changed | search.preview.poll();
+        if search.accept && !status.running {
+            search.accept = false;
+            if let Some(exit) = search.open_selected() {
+                return Ok(exit);
+            }
+        }
+        if redraw {
+            terminal.draw(|frame| search.draw(frame, palette, indexing))?;
+            search.preview.after_draw()?;
+            redraw = false;
+        }
+        let delay = if indexing || status.running { 16 } else { 80 };
+        if !event::poll(Duration::from_millis(delay))? {
+            continue;
+        }
+        redraw = true;
+        match event::read()? {
+            Event::Key(key) => {
+                if let Some(exit) = search.key(key, status.running) {
+                    return Ok(exit);
+                }
+            }
+            Event::Paste(text) if search.mode == Mode::Insert => {
+                input::insert_text(&mut search.query, &mut search.cursor, &text);
+                search.reparse();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_leaves_editing_then_returns_to_pdf_files() {
+        let mut search = Search::new("paper".into());
+        let press =
+            |search: &mut Search, code| search.key(KeyEvent::new(code, KeyModifiers::NONE), false);
+        assert!(press(&mut search, KeyCode::Esc).is_none());
+        assert!(press(&mut search, KeyCode::Char('j')).is_none());
+        assert_eq!(search.query, "paper");
+        assert!(matches!(press(&mut search, KeyCode::Esc), Some(Exit::Back)));
+    }
+}

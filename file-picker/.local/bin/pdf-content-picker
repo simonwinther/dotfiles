@@ -1,2 +1,2 @@
 #!/bin/sh
-exec python3 "${XDG_DATA_HOME:-$HOME/.local/share}/file-picker/pdf_content_picker.py" "$@"
+exec file-picker --pdf-contents "$@"

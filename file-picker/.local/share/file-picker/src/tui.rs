@@ -1,4 +1,7 @@
 //! Disposable Ratatui picker. Scanning and fuzzy matching never run on the UI thread.
+mod input;
+mod pdf;
+
 use crate::{
     Options, Result, SortOrder, appearance_colors, executable_path, home, scan_args,
     terminate_with_parent,
@@ -10,6 +13,7 @@ use crossterm::{
     },
     execute,
 };
+use input::Mode;
 use nucleo::{
     Config, Matcher, Nucleo,
     pattern::{CaseMatching, Normalization},
@@ -42,7 +46,7 @@ pub(super) enum SelectionAction {
     Path,
     Drag,
     Open,
-    OpenPdf,
+    OpenPdf(Option<u32>),
 }
 
 #[derive(Debug)]
@@ -51,9 +55,8 @@ pub(super) struct Selection {
     pub action: SelectionAction,
 }
 
-pub(super) enum PickerExit {
+enum PickerExit {
     Closed,
-    Selected(Selection),
     SearchPdfContents(String),
 }
 
@@ -311,6 +314,7 @@ struct Picker {
     pending: Option<Choice>,
     error: Option<String>,
     palette: Palette,
+    mode: Mode,
 }
 
 #[derive(Clone, Copy)]
@@ -371,6 +375,7 @@ impl Picker {
             pending: None,
             error: None,
             palette: Palette::current(),
+            mode: Mode::Insert,
         }
     }
 
@@ -489,9 +494,7 @@ impl Picker {
     }
 
     fn insert(&mut self, text: &str) {
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        self.query.insert_str(self.cursor, &text);
-        self.cursor += text.len();
+        input::insert_text(&mut self.query, &mut self.cursor, text);
         self.update_query();
     }
 
@@ -542,7 +545,7 @@ impl Picker {
                 self.menu = Some((paths[0].clone(), 0));
                 return None;
             }
-            Choice::Default if self.options.pdf => SelectionAction::OpenPdf,
+            Choice::Default if self.options.pdf => SelectionAction::OpenPdf(None),
             Choice::Default => SelectionAction::Copy,
             Choice::Action(action) => action,
         };
@@ -559,7 +562,21 @@ impl Picker {
             return Ok(None);
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+        if ctrl && key.code == KeyCode::Char('c') {
+            return Ok(Some(PickerExit::Closed));
+        }
+        if self.options.pdf && key.code == KeyCode::Esc && self.jump.take().is_some() {
+            return Ok(None);
+        }
+        let key = if self.options.pdf && self.jump.is_none() {
+            let Some(key) = self.mode.translate(key) else {
+                return Ok(None);
+            };
+            key
+        } else {
+            key
+        };
+        if key.code == KeyCode::Esc {
             return Ok(Some(PickerExit::Closed));
         }
         if let Some((_, selected)) = &mut self.menu {
@@ -656,58 +673,14 @@ impl Picker {
                 self.options.all = true;
                 self.refresh()?;
             }
-            KeyCode::Left => {
-                self.cursor = self.query[..self.cursor]
-                    .char_indices()
-                    .last()
-                    .map_or(0, |(i, _)| i)
+            KeyCode::Home if self.options.pdf && self.mode != Mode::Insert => self.selected = 0,
+            KeyCode::End if self.options.pdf && self.mode != Mode::Insert => {
+                self.selected = self.count().saturating_sub(1)
             }
-            KeyCode::Right => {
-                self.cursor += self.query[self.cursor..]
-                    .chars()
-                    .next()
-                    .map_or(0, char::len_utf8)
-            }
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.query.len(),
-            KeyCode::Char('e') if ctrl => self.cursor = self.query.len(),
-            KeyCode::Backspace | KeyCode::Char('h') if key.code == KeyCode::Backspace || ctrl => {
-                if self.cursor > 0 {
-                    let start = self.query[..self.cursor].char_indices().last().unwrap().0;
-                    self.query.drain(start..self.cursor);
-                    self.cursor = start;
-                    self.update_query();
-                }
-            }
-            KeyCode::Delete => {
-                if let Some(c) = self.query[self.cursor..].chars().next() {
-                    self.query.drain(self.cursor..self.cursor + c.len_utf8());
-                    self.update_query();
-                }
-            }
-            KeyCode::Char('w') if ctrl => {
-                let prefix = &self.query[..self.cursor];
-                let start = prefix
-                    .trim_end()
-                    .char_indices()
-                    .rev()
-                    .find(|(_, c)| c.is_whitespace())
-                    .map_or(0, |(i, c)| i + c.len_utf8());
-                self.query.drain(start..self.cursor);
-                self.cursor = start;
-                self.update_query();
-            }
-            KeyCode::Char('k') if ctrl => {
-                self.query.truncate(self.cursor);
-                self.update_query();
-            }
-            KeyCode::Char('l') if ctrl => {
-                self.query.clear();
-                self.cursor = 0;
-                self.update_query();
-            }
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.insert(&c.to_string())
+            _ if (!self.options.pdf || self.mode == Mode::Insert)
+                && input::edit(&mut self.query, &mut self.cursor, key) =>
+            {
+                self.update_query()
             }
             _ => {}
         }
@@ -721,7 +694,7 @@ impl Picker {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) =>
             {
-                SelectionAction::OpenPdf
+                SelectionAction::OpenPdf(None)
             }
             0 => SelectionAction::Open,
             1 => SelectionAction::Path,
@@ -763,25 +736,15 @@ impl Picker {
             Paragraph::new(title).style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
             heading,
         );
-        let search_block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(p.border))
-            .title(" Search ");
-        let input = search_block.inner(search);
-        let cursor_width = UnicodeWidthStr::width(&self.query[..self.cursor]);
-        let scroll = cursor_width.saturating_sub(input.width.saturating_sub(1) as usize) as u16;
-        frame.render_widget(
-            Paragraph::new(self.query.as_str())
-                .scroll((0, scroll))
-                .block(search_block),
+        input::draw_query(
+            frame,
             search,
+            &self.query,
+            self.cursor,
+            self.options.pdf.then_some(self.mode),
+            p.border,
+            self.jump.is_none() && self.menu.is_none(),
         );
-        if input.width > 0 && input.height > 0 && self.jump.is_none() && self.menu.is_none() {
-            frame.set_cursor_position((
-                input.x + (cursor_width as u16).saturating_sub(scroll),
-                input.y,
-            ));
-        }
         let rows = files.height.max(1) as usize;
         if self.rows != rows {
             self.jump = None;
@@ -909,7 +872,12 @@ impl Picker {
         let hints = if self.options.recent {
             "Enter choose action   Alt+S jump   Ctrl+D/U half page\nCtrl+T sort   Ctrl+R refresh   Esc close"
         } else if self.options.pdf {
-            "Enter open   Ctrl+F search contents   Alt+S jump\nCtrl+D/U half page   Ctrl+T sort   Ctrl+R refresh   Esc close"
+            match self.mode {
+                Mode::Insert => "Ctrl+F search contents   Enter open PDF   Esc normal mode",
+                _ => {
+                    "j/k move   gg/G first/last   / or i edit   Ctrl+F search contents\nCtrl+D/U half page   Enter open PDF   Esc close"
+                }
+            }
         } else {
             "Enter copy   Ctrl+O open   Ctrl+G drag   Ctrl+Y path   Tab select\nAlt+S jump   Ctrl+D/U half page   Ctrl+T sort   Ctrl+R refresh\nCtrl+A all files   Ctrl+S whole PC   Esc close"
         };
@@ -957,7 +925,7 @@ impl Drop for PasteMode {
     }
 }
 
-pub(super) fn pick(options: &Options) -> Result<PickerExit> {
+pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<Option<Selection>> {
     // The cached snapshot loads while the desktop palette is detected.
     let scan = Scan::start(options)?;
     let mut picker = Picker::new(options);
@@ -966,7 +934,22 @@ pub(super) fn pick(options: &Options) -> Result<PickerExit> {
         execute!(io::stdout(), EnableBracketedPaste)?;
         let _paste = PasteMode;
         let mut redraw = true;
+        let mut content_query = initial_content.map(str::to_owned);
         loop {
+            if let Some(query) = content_query.take() {
+                match pdf::pick(terminal, &picker.options, query, picker.palette) {
+                    Ok(pdf::Exit::Back) => picker.mode = Mode::Normal,
+                    Ok(pdf::Exit::Closed) => return Ok(None),
+                    Ok(pdf::Exit::Open(path, page)) => {
+                        return Ok(Some(Selection {
+                            paths: vec![path],
+                            action: SelectionAction::OpenPdf(Some(page)),
+                        }));
+                    }
+                    Err(error) => picker.error = Some(error.to_string()),
+                }
+                redraw = true;
+            }
             if let Some(scan) = &mut picker.scan {
                 match scan.poll() {
                     Ok((updates, finished)) => {
@@ -1015,7 +998,7 @@ pub(super) fn pick(options: &Options) -> Result<PickerExit> {
                         redraw = true;
                         continue;
                     }
-                    return Ok(PickerExit::Selected(selection));
+                    return Ok(Some(selection));
                 }
             }
             if redraw {
@@ -1032,12 +1015,16 @@ pub(super) fn pick(options: &Options) -> Result<PickerExit> {
             }
             redraw = true;
             match event::read()? {
-                Event::Key(key) => {
-                    if let Some(exit) = picker.key(key)? {
-                        return Ok(exit);
-                    }
-                }
-                Event::Paste(text) if picker.jump.is_none() && picker.menu.is_none() => {
+                Event::Key(key) => match picker.key(key)? {
+                    Some(PickerExit::SearchPdfContents(query)) => content_query = Some(query),
+                    Some(PickerExit::Closed) => return Ok(None),
+                    None => {}
+                },
+                Event::Paste(text)
+                    if picker.jump.is_none()
+                        && picker.menu.is_none()
+                        && (!picker.options.pdf || picker.mode == Mode::Insert) =>
+                {
                     picker.insert(&text)
                 }
                 Event::Resize(_, _) => picker.jump = None,
@@ -1129,6 +1116,31 @@ mod tests {
     }
 
     #[test]
+    fn pdf_normal_mode_navigates_without_editing_the_filename_query() {
+        let mut picker = fixture(&["/a.pdf".into(), "/b.pdf".into(), "/c.pdf".into()]);
+        picker.options.pdf = true;
+        let mut press = |key| picker.key(KeyEvent::new(key, KeyModifiers::NONE)).unwrap();
+        assert!(press(KeyCode::Esc).is_none());
+        assert!(press(KeyCode::Char('j')).is_none());
+        assert!(press(KeyCode::Char('G')).is_none());
+        assert_eq!(picker.selected, 2);
+        for code in ['g', 'g'] {
+            picker
+                .key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert_eq!(picker.selected, 0);
+        assert!(picker.query.is_empty());
+        picker
+            .key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+            .unwrap();
+        picker
+            .key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(picker.query, "j");
+    }
+
+    #[test]
     fn unicode_query_editing_and_paste_cannot_inject_terminal_controls() {
         let mut picker = fixture(&[]);
         picker.insert("aø\x1b\nb");
@@ -1176,7 +1188,7 @@ mod tests {
         picker.options.recent = true;
         assert!(picker.choose(Choice::Default).is_none());
         let selection = picker.finish_menu().unwrap();
-        assert_eq!(selection.action, SelectionAction::OpenPdf);
+        assert_eq!(selection.action, SelectionAction::OpenPdf(None));
         assert_eq!(selection.paths, [path]);
         assert!(matches!(
             picker
