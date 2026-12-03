@@ -241,7 +241,7 @@ impl Search {
         };
         frame.render_widget(Paragraph::new(hints).style(muted), footer.hints);
         if leader_open {
-            leader::draw_hint(frame, footer.hints, muted, reveal);
+            leader::draw_hint(frame, footer.hints, palette, reveal);
         }
     }
 }

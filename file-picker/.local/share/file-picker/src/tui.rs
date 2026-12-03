@@ -968,7 +968,7 @@ impl Picker {
             footer.hints,
         );
         if let Some(view) = menu_view {
-            leader::draw_hint(frame, footer.hints, Style::default().fg(p.muted), reveal);
+            leader::draw_hint(frame, footer.hints, p, reveal);
             leader::draw(frame, &footer, view, p, reveal);
         }
         if let Some((path, selected)) = &self.menu {

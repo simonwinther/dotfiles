@@ -75,7 +75,6 @@ const OPEN_DURATION: Duration = Duration::from_millis(140);
 /// Columns kept free for the status line and hint left of the menu.
 const MIN_TEXT_WIDTH: u16 = 32;
 const CELL_GAP: u16 = 2;
-pub(super) const HINT: &str = "Choose an action   Esc cancel";
 
 /// Bottom band below a full-width separator. Its height does not depend on
 /// whether the menu is open, so opening it never moves or hides list rows.
@@ -188,15 +187,26 @@ impl Reveal {
 }
 
 /// Slides the hint in from the left.
-pub(super) fn draw_hint(frame: &mut Frame, area: Rect, style: Style, progress: f32) {
-    let width = (HINT.len() as u16).min(area.width);
+pub(super) fn draw_hint(frame: &mut Frame, area: Rect, palette: Palette, progress: f32) {
+    let hint = Line::from(vec![
+        Span::raw("Choose an action  ·  "),
+        Span::styled(
+            "Esc",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" cancel"),
+    ])
+    .style(Style::default().fg(palette.muted).bg(palette.bg));
+    let width = (hint.width() as u16).min(area.width);
     let piece_area = Rect {
         width,
         height: area.height.min(1),
         ..area
     };
     let mut piece = Buffer::empty(piece_area);
-    Line::styled(HINT, style).render(piece_area, &mut piece);
+    hint.render(piece_area, &mut piece);
     let offset = -((1.0 - progress) * f32::from(width)).round() as i32;
     blit(frame.buffer_mut(), &piece, offset, piece_area);
 }
@@ -345,7 +355,7 @@ mod tests {
                     .draw(|f| {
                         draw_separator(f, footer.separator, palette);
                         draw(f, &footer, view, palette, progress);
-                        draw_hint(f, footer.hints, Style::default(), progress);
+                        draw_hint(f, footer.hints, palette, progress);
                     })
                     .unwrap();
                 let buffer = terminal.backend().buffer();
@@ -355,7 +365,16 @@ mod tests {
                 let separator = &rows[usize::from(footer.separator.y)];
                 assert!(separator.trim().starts_with('─'));
                 assert_eq!(separator.contains(view.title()), visible);
-                assert_eq!(rows[usize::from(footer.hints.y)].contains(HINT), visible);
+                let hint = &rows[usize::from(footer.hints.y)];
+                assert_eq!(hint.contains("Choose an action  ·  Esc cancel"), visible);
+                if visible {
+                    let esc = hint.find("Esc").unwrap();
+                    let esc_x = hint[..esc].chars().count() as u16;
+                    assert_eq!(buffer[(esc_x, footer.hints.y)].fg, palette.accent);
+                    for x in footer.hints.x..esc_x + 10 {
+                        assert_eq!(buffer[(x, footer.hints.y)].bg, palette.bg);
+                    }
+                }
                 assert!(
                     !rows
                         .iter()
