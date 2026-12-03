@@ -3,11 +3,13 @@ use super::{Palette, SelectionAction};
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
-    layout::Rect,
+    buffer::Buffer,
+    layout::{Constraint, Layout, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear},
+    widgets::Widget,
 };
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub(super) enum View {
@@ -68,103 +70,219 @@ pub(super) fn action(view: View, key: KeyCode) -> Option<Action> {
         .map(|(_, _, action)| *action)
 }
 
-/// Reserve the menu's rows at the bottom so it cannot obscure files or page images.
-pub(super) fn footer_layout(
-    bounds: Rect,
-    lines: u16,
-    menu: Option<View>,
-) -> (Rect, Rect, Option<Rect>) {
-    let popup = menu.map(|view| {
-        let bindings = view.bindings();
-        let cell_width = bindings
-            .iter()
-            .map(|(_, label, _)| label.len() as u16 + 5)
-            .max()
-            .unwrap();
-        let columns = if bindings.len() > 1 && bounds.width >= 2 * cell_width + 2 {
-            2
-        } else {
-            1
-        };
-        let width = (columns * cell_width + 2).min(bounds.width);
-        let height = ((bindings.len() as u16).div_ceil(columns) + 2).min(bounds.height);
-        Rect::new(
-            bounds.right() - width,
-            bounds.bottom() - height,
-            width,
-            height,
-        )
-    });
-    let footer_height = lines.min(bounds.height);
-    let reserved = popup.map_or(footer_height, |r| footer_height.max(r.height));
-    let main = Rect {
-        height: bounds.height - reserved,
-        ..bounds
-    };
-    let text_width = popup.map_or(bounds.width, |r| (r.x - bounds.x).saturating_sub(1));
-    let text = Rect::new(
-        bounds.x,
-        bounds.bottom() - footer_height,
-        text_width,
-        footer_height,
-    );
-    (main, text, popup)
+/// How long the menu takes to slide in after Space is pressed.
+const OPEN_DURATION: Duration = Duration::from_millis(140);
+/// Columns kept free for the status line and hint left of the menu.
+const MIN_TEXT_WIDTH: u16 = 32;
+const CELL_GAP: u16 = 2;
+pub(super) const HINT: &str = "Choose an action   Esc cancel";
+
+/// Bottom band below a full-width separator. Its height does not depend on
+/// whether the menu is open, so opening it never moves or hides list rows.
+pub(super) struct Footer {
+    pub main: Rect,
+    pub separator: Rect,
+    pub status: Rect,
+    pub hints: Rect,
+    pub menu: Option<Rect>,
 }
 
-pub(super) fn draw(frame: &mut Frame, popup: Rect, view: View, palette: Palette) {
-    if popup.is_empty() {
-        return;
+impl View {
+    fn title(self) -> &'static str {
+        match self {
+            Self::AllFiles => " File actions ",
+            _ => " PDF actions ",
+        }
     }
-    let bindings = view.bindings();
+
+    fn cell_width(self) -> u16 {
+        let label = self
+            .bindings()
+            .iter()
+            .map(|(_, l, _)| l.len())
+            .max()
+            .unwrap();
+        label as u16 + 3 + CELL_GAP
+    }
+
+    /// Use the fewest columns whose rows fit the footer, as space allows.
+    fn menu_size(self, width: u16, rows: u16) -> (u16, u16) {
+        let count = self.bindings().len() as u16;
+        let cell = self.cell_width();
+        let room = match width.saturating_sub(MIN_TEXT_WIDTH) {
+            room if room + CELL_GAP >= cell => room,
+            _ => width,
+        };
+        let max_columns = ((room + CELL_GAP) / cell).clamp(1, count);
+        let columns = (1..=max_columns)
+            .find(|&c| count.div_ceil(c) <= rows)
+            .unwrap_or(max_columns);
+        let width = (columns * cell - CELL_GAP).min(width);
+        (width, count.div_ceil(columns))
+    }
+}
+
+pub(super) fn footer_layout(bounds: Rect, lines: u16, menu: Option<View>) -> Footer {
+    let size = menu.map(|view| view.menu_size(bounds.width, lines));
+    let rows = size.map_or(lines, |(_, height)| height.max(lines));
+    let band = (rows + 1).min(bounds.height);
+    let main = Rect {
+        height: bounds.height - band,
+        ..bounds
+    };
+    let separator = Rect::new(bounds.x, main.bottom(), bounds.width, band.min(1));
+    let text_rows = band.saturating_sub(1);
+    let menu = size.map(|(width, height)| {
+        Rect::new(
+            bounds.right() - width,
+            separator.bottom(),
+            width,
+            height.min(text_rows),
+        )
+    });
+    let text_width = menu.map_or(bounds.width, |m| {
+        (m.x - bounds.x).saturating_sub(CELL_GAP + 1)
+    });
+    let text = Rect::new(bounds.x, separator.bottom(), text_width, text_rows);
+    let [status, hints] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(text);
+    Footer {
+        main,
+        separator,
+        status,
+        hints,
+        menu,
+    }
+}
+
+pub(super) fn draw_separator(frame: &mut Frame, separator: Rect, palette: Palette) {
+    let line = "─".repeat(usize::from(separator.width));
+    frame.render_widget(
+        Line::styled(line, Style::default().fg(palette.border)),
+        separator,
+    );
+}
+
+/// Tracks when the menu opened so it can slide in instead of appearing at once.
+#[derive(Default)]
+pub(super) struct Reveal {
+    opened: Option<Instant>,
+    animating: bool,
+}
+
+impl Reveal {
+    /// Eased progress from 0 to 1 while the menu is open.
+    pub(super) fn progress(&mut self, open: bool) -> f32 {
+        if !open {
+            *self = Self::default();
+            return 0.0;
+        }
+        let opened = *self.opened.get_or_insert_with(Instant::now);
+        let linear = opened.elapsed().as_secs_f32() / OPEN_DURATION.as_secs_f32();
+        self.animating = linear < 1.0;
+        1.0 - (1.0 - linear.min(1.0)).powi(3)
+    }
+
+    pub(super) fn animating(&self) -> bool {
+        self.animating
+    }
+}
+
+/// Slides the hint in from the left.
+pub(super) fn draw_hint(frame: &mut Frame, area: Rect, style: Style, progress: f32) {
+    let width = (HINT.len() as u16).min(area.width);
+    let piece_area = Rect {
+        width,
+        height: area.height.min(1),
+        ..area
+    };
+    let mut piece = Buffer::empty(piece_area);
+    Line::styled(HINT, style).render(piece_area, &mut piece);
+    let offset = -((1.0 - progress) * f32::from(width)).round() as i32;
+    blit(frame.buffer_mut(), &piece, offset, piece_area);
+}
+
+/// Slides the borderless menu, and its title in the separator, in from the right.
+pub(super) fn draw(
+    frame: &mut Frame,
+    footer: &Footer,
+    view: View,
+    palette: Palette,
+    progress: f32,
+) {
+    let Some(menu) = footer.menu.filter(|m| !m.is_empty()) else {
+        return;
+    };
     let base = Style::default().bg(palette.bg).fg(palette.fg);
     let accent = Style::default()
         .fg(palette.accent)
         .add_modifier(Modifier::BOLD);
-    frame.render_widget(Clear, popup);
-    let content = if popup.height >= 3 && popup.width >= 5 {
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title(match view {
-                View::AllFiles => " File actions ",
-                _ => " PDF actions ",
-            })
-            .border_style(Style::default().fg(palette.border))
-            .title_style(accent)
-            .style(base);
-        let inner = block.inner(popup);
-        frame.render_widget(block, popup);
-        inner
-    } else {
-        frame.render_widget(Block::default().style(base), popup);
-        popup
+    // Widen the slide for a title longer than a one-column menu.
+    let width = menu
+        .width
+        .max(view.title().len() as u16 + 2)
+        .min(menu.right() - footer.separator.x);
+    let title_row = Rect {
+        x: menu.right() - width,
+        width,
+        ..footer.separator
     };
+    let area = menu.union(title_row);
+    let mut piece = Buffer::empty(area);
+    piece.set_style(area, base);
+    if !title_row.is_empty() {
+        Line::from(vec![
+            Span::styled("─", Style::default().fg(palette.border)),
+            Span::styled(view.title(), accent),
+            Span::styled(
+                "─".repeat(usize::from(width)),
+                Style::default().fg(palette.border),
+            ),
+        ])
+        .render(title_row, &mut piece);
+    }
 
-    // In a short split, fit all keys first and let Ratatui clip long labels.
+    // In a short terminal, fit all keys first and let long labels clip.
+    let bindings = view.bindings();
     let columns = (bindings.len() as u16)
-        .div_ceil(content.height)
-        .min(content.width);
-    let width = content.width / columns;
+        .div_ceil(menu.height)
+        .min(menu.width);
+    let cell = view.cell_width().min(menu.width / columns);
     for (index, (key, label, _)) in bindings
         .iter()
-        .take(usize::from(columns) * usize::from(content.height))
+        .take(usize::from(columns) * usize::from(menu.height))
         .enumerate()
     {
         let index = index as u16;
-        let cell = Rect::new(
-            content.x + index % columns * width,
-            content.y + index / columns,
-            width,
-            1,
-        );
-        frame.render_widget(
-            Line::from(vec![
-                Span::styled(key.to_string(), accent),
-                Span::raw("  "),
-                Span::raw(*label),
-            ])
-            .style(base),
-            cell,
-        );
+        let x = menu.x + index % columns * cell;
+        let width = if index % columns == columns - 1 {
+            menu.right() - x
+        } else {
+            cell
+        };
+        Line::from(vec![
+            Span::styled(key.to_string(), accent),
+            Span::raw("  "),
+            Span::raw(*label),
+        ])
+        .style(base)
+        .render(Rect::new(x, menu.y + index / columns, width, 1), &mut piece);
+    }
+    let offset = ((1.0 - progress) * f32::from(area.width)).round() as i32;
+    blit(frame.buffer_mut(), &piece, offset, area);
+}
+
+/// Copies `piece` shifted horizontally by `offset`, dropping cells outside `clip`.
+fn blit(target: &mut Buffer, piece: &Buffer, offset: i32, clip: Rect) {
+    let clip = clip.intersection(target.area);
+    for y in piece.area.top()..piece.area.bottom() {
+        for x in piece.area.left()..piece.area.right() {
+            let Ok(shifted) = u16::try_from(i32::from(x) + offset) else {
+                continue;
+            };
+            if clip.contains(Position::new(shifted, y)) {
+                target[(shifted, y)] = piece[(x, y)].clone();
+            }
+        }
     }
 }
 
@@ -201,29 +319,66 @@ mod tests {
             selected: Color::DarkGray,
             border: Color::Gray,
         };
-        for view in [View::PdfFiles, View::Contents, View::AllFiles] {
-            let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
-            let bounds = Rect::new(2, 1, 36, 10);
-            let (main, text, popup) = footer_layout(bounds, 2, Some(view));
-            let popup = popup.unwrap();
+        for (view, lines) in [
+            (View::PdfFiles, 3),
+            (View::Contents, 2),
+            (View::AllFiles, 3),
+        ] {
+            let bounds = Rect::new(2, 1, 116, 20);
+            let closed = footer_layout(bounds, lines, None);
+            let footer = footer_layout(bounds, lines, Some(view));
+            let menu = footer.menu.unwrap();
             assert_eq!(
-                (popup.right(), popup.bottom()),
-                (bounds.right(), bounds.bottom())
+                footer.main, closed.main,
+                "opening the menu must not move the list"
             );
-            assert!(main.bottom() <= popup.y && text.right() < popup.x);
-            terminal.draw(|f| draw(f, popup, view, palette)).unwrap();
-            let buffer = terminal.backend().buffer();
-            let rows: Vec<String> = (0..12)
-                .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
-                .collect();
-            for (key, label, command) in view.bindings() {
-                assert_eq!(action(view, KeyCode::Char(*key)), Some(*command));
+            assert_eq!(footer.separator, closed.separator);
+            assert_eq!(
+                (menu.right(), menu.y),
+                (bounds.right(), footer.separator.bottom())
+            );
+            assert!(footer.hints.right() < menu.x);
+
+            for (progress, visible) in [(0.0, false), (1.0, true)] {
+                let mut terminal = Terminal::new(TestBackend::new(120, 22)).unwrap();
+                terminal
+                    .draw(|f| {
+                        draw_separator(f, footer.separator, palette);
+                        draw(f, &footer, view, palette, progress);
+                        draw_hint(f, footer.hints, Style::default(), progress);
+                    })
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let rows: Vec<String> = (0..22)
+                    .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect())
+                    .collect();
+                let separator = &rows[usize::from(footer.separator.y)];
+                assert!(separator.trim().starts_with('─'));
+                assert_eq!(separator.contains(view.title()), visible);
+                assert_eq!(rows[usize::from(footer.hints.y)].contains(HINT), visible);
                 assert!(
-                    rows.iter()
-                        .any(|row| row.contains(&format!("{key}  {label}")))
+                    !rows
+                        .iter()
+                        .any(|row| row.contains('╭') || row.contains('╰'))
                 );
+                for (key, label, command) in view.bindings() {
+                    assert_eq!(action(view, KeyCode::Char(*key)), Some(*command));
+                    let shown = rows
+                        .iter()
+                        .any(|row| row.contains(&format!("{key}  {label}")));
+                    assert_eq!(shown, visible);
+                }
             }
-            assert!((0..12).all(|y| (0..popup.x).all(|x| buffer[(x, y)].symbol() == " ")));
         }
+    }
+
+    #[test]
+    fn narrow_terminals_grow_the_footer_instead_of_dropping_keys() {
+        let bounds = Rect::new(0, 0, 24, 20);
+        let footer = footer_layout(bounds, 2, Some(View::AllFiles));
+        let menu = footer.menu.unwrap();
+        assert_eq!(menu.height, 7);
+        assert_eq!(footer.main.bottom(), footer.separator.y);
+        assert_eq!(footer.separator.bottom(), menu.y);
     }
 }

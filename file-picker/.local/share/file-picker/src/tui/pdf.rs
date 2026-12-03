@@ -20,6 +20,7 @@ struct Search {
     rows: usize,
     preview: PagePreview,
     accept: bool,
+    reveal: leader::Reveal,
 }
 
 impl Search {
@@ -35,6 +36,7 @@ impl Search {
             rows: 1,
             preview: PagePreview::new(),
             accept: false,
+            reveal: leader::Reveal::default(),
         };
         search.reparse();
         search
@@ -125,13 +127,11 @@ impl Search {
         let muted = Style::default().fg(palette.muted);
         frame.render_widget(Block::default().style(base), area);
         let inner = area.inner(ratatui::layout::Margin::new(2, 1));
-        let (main, footer_area, menu) = leader::footer_layout(
-            inner,
-            2,
-            (self.mode == Mode::Leader).then_some(leader::View::Contents),
-        );
-        let [status, footer] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(footer_area);
+        let leader_open = self.mode == Mode::Leader;
+        let footer = leader::footer_layout(inner, 2, leader_open.then_some(leader::View::Contents));
+        let reveal = self.reveal.progress(leader_open);
+        let (main, status) = (footer.main, footer.status);
+        leader::draw_separator(frame, footer.separator, palette);
         let [title, query, body] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(3),
@@ -214,8 +214,8 @@ impl Search {
                 list,
             );
         }
-        if let Some(menu) = menu {
-            leader::draw(frame, menu, leader::View::Contents, palette);
+        if leader_open {
+            leader::draw(frame, &footer, leader::View::Contents, palette, reveal);
         }
         let current = snapshot.get_matched_item(self.selected as u32);
         let page = current.map(|item| (item.data.path.as_ref(), item.data.page));
@@ -236,10 +236,13 @@ impl Search {
         }
         let hints = match self.mode {
             Mode::Insert => "Type to search   Enter open page   Esc normal mode",
-            Mode::Leader => "Choose an action   Esc cancel",
+            Mode::Leader => "",
             _ => "Space actions   j/k move   gg/G first/last   / edit   Enter open page   Esc back",
         };
-        frame.render_widget(Paragraph::new(hints).style(muted), footer);
+        frame.render_widget(Paragraph::new(hints).style(muted), footer.hints);
+        if leader_open {
+            leader::draw_hint(frame, footer.hints, muted, reveal);
+        }
     }
 }
 
@@ -303,9 +306,13 @@ pub(super) fn pick(
         if redraw {
             terminal.draw(|frame| search.draw(frame, palette, indexing))?;
             search.preview.after_draw()?;
-            redraw = false;
+            redraw = search.reveal.animating();
         }
-        let delay = if indexing || status.running { 16 } else { 80 };
+        let delay = if redraw || indexing || status.running {
+            16
+        } else {
+            80
+        };
         if !event::poll(Duration::from_millis(delay))? {
             continue;
         }

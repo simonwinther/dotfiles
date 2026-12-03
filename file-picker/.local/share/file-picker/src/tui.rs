@@ -317,6 +317,7 @@ struct Picker {
     error: Option<String>,
     palette: Palette,
     mode: Mode,
+    reveal: leader::Reveal,
 }
 
 #[derive(Clone, Copy)]
@@ -383,6 +384,7 @@ impl Picker {
             } else {
                 Mode::Insert
             },
+            reveal: leader::Reveal::default(),
         }
     }
 
@@ -783,9 +785,10 @@ impl Picker {
         } else {
             3
         };
-        let (main, footer_area, menu) = leader::footer_layout(inner, footer_height + 1, menu_view);
-        let [status, footer] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(footer_area);
+        let footer = leader::footer_layout(inner, footer_height + 1, menu_view);
+        let reveal = self.reveal.progress(menu_view.is_some());
+        let (main, status) = (footer.main, footer.status);
+        leader::draw_separator(frame, footer.separator, p);
         let [heading, search, files] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(3),
@@ -942,7 +945,7 @@ impl Picker {
         } else if self.options.pdf {
             match self.mode {
                 Mode::Insert => "Type to filter   Enter open PDF   Esc normal mode",
-                Mode::Leader => "Choose an action   Esc cancel",
+                Mode::Leader => "",
                 _ => {
                     "Space actions   / filter filenames   j/k move   Enter open PDF   Esc close\ngg/G first/last   Ctrl+D/U half page"
                 }
@@ -952,7 +955,7 @@ impl Picker {
                 Mode::Insert => {
                     "Type to find files   Tab mark   Enter copy files   Esc normal mode"
                 }
-                Mode::Leader => "Choose an action   Esc cancel",
+                Mode::Leader => "",
                 _ => {
                     "Space actions   / filter   j/k move   Tab mark   Enter copy files   Esc back to PDFs"
                 }
@@ -962,10 +965,11 @@ impl Picker {
         };
         frame.render_widget(
             Paragraph::new(hints).style(Style::default().fg(p.muted)),
-            footer,
+            footer.hints,
         );
-        if let (Some(menu), Some(view)) = (menu, menu_view) {
-            leader::draw(frame, menu, view, p);
+        if let Some(view) = menu_view {
+            leader::draw_hint(frame, footer.hints, Style::default().fg(p.muted), reveal);
+            leader::draw(frame, &footer, view, p, reveal);
         }
         if let Some((path, selected)) = &self.menu {
             let popup = Rect::new(
@@ -1080,9 +1084,11 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
             }
             if redraw {
                 terminal.draw(|frame| picker.draw(frame))?;
-                redraw = false;
+                redraw = picker.reveal.animating();
             }
-            let delay = if running || picker.updating || picker.replacement.is_some() {
+            let delay = if redraw {
+                16
+            } else if running || picker.updating || picker.replacement.is_some() {
                 8
             } else {
                 250
