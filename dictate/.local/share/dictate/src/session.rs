@@ -463,6 +463,7 @@ pub async fn worker(fd: i32) -> Result<()> {
         start_ms: stamp,
         live,
         revise: launch.mode == "revise",
+        postprocess: c.yes("CLEANUP_LLM"),
         provider: if live {
             c.get("LIVE_PROVIDER")
         } else {

@@ -41,6 +41,11 @@ enum Commands {
         #[arg(value_parser = ["openai", "soniox"])]
         name: Option<String>,
     },
+    /// Show or toggle filler-word cleanup for future recordings.
+    Postprocess {
+        #[arg(value_parser = ["toggle"])]
+        action: Option<String>,
+    },
     /// Create or validate personal vocabulary.
     Dictionary {
         #[arg(value_parser=["init","path","check"])]
@@ -229,6 +234,28 @@ async fn run() -> Result<()> {
                 c.get("LIVE_PROVIDER"),
                 c.get(c.live_model_setting())
             );
+            Ok(())
+        }
+        Commands::Postprocess { action } => {
+            let enabled = if action.is_some() {
+                let state = config::state_dir();
+                storage::private_dir(&state)?;
+                let lock = storage::private_file(&state.join("postprocess.lock"), true)?;
+                lock.lock()?;
+                let enabled = !Config::load()?.yes("CLEANUP_LLM");
+                storage::write_private(
+                    &state.join("postprocess"),
+                    if enabled { "1" } else { "0" },
+                )?;
+                enabled
+            } else {
+                c.yes("CLEANUP_LLM")
+            };
+            let status = if enabled { "ON" } else { "OFF" };
+            println!("{status}");
+            if action.is_some() {
+                desktop::notify("Voice postprocessing", &format!("Postprocess {status}")).await;
+            }
             Ok(())
         }
         Commands::Provider { name } => {

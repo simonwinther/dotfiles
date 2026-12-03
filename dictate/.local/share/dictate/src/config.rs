@@ -201,6 +201,11 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e).context("Cannot read saved live provider"),
         }
+        match fs::read_to_string(state_dir().join("postprocess")) {
+            Ok(value) => c.set("CLEANUP_LLM", value.trim()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e).context("Cannot read saved postprocessing setting"),
+        }
         Ok(c)
     }
     pub fn get(&self, key: &str) -> &str {

@@ -15,6 +15,8 @@ pub struct View {
     pub source: String,
     #[serde(default)]
     pub provider: String,
+    #[serde(default)]
+    pub postprocess: bool,
     pub cost_rate: f64,
     pub currency: String,
     pub exchange: f64,
@@ -32,6 +34,7 @@ impl Default for View {
             revise: false,
             source: String::new(),
             provider: String::new(),
+            postprocess: false,
             cost_rate: 0.,
             currency: "DKK".into(),
             exchange: 6.4104,

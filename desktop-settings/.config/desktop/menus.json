@@ -123,6 +123,7 @@
   },
   "toggle": {
     "items": {
+      "󰍬  Voice postprocessing": ["exec", "dictate", "postprocess", "toggle"],
       "󱄄  Automatic screensaver": ["toggle", "screensaver"],
       "󰔎  Night light": ["toggle", "nightlight"],
       "󱫖  Idle lock": ["toggle", "idle"],

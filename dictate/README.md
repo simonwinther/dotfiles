@@ -48,6 +48,7 @@ dictate batch {start,stop,cancel,toggle,once,status,retry,discard} [--language x
 dictate revise {start,stop,cancel,toggle,status}
 dictate {cancel,status,check,models}
 dictate provider [openai|soniox]
+dictate postprocess [toggle]
 dictate dictionary {init,path,check}
 dictate bench AUDIO [SPEEDUP_FACTOR ...] [--language xx]
 dictate eval init [DIRECTORY]
@@ -65,6 +66,12 @@ technical-term recall, and number recall.
 as the shortcut, without clipboard delivery. Reports include first visible text
 and final transcript delay after the audio ends; connection setup is included.
 The reference text is used only for scoring and is never sent to the model.
+
+**Trigger → Toggle → Voice postprocessing** shows whether filler-word cleanup
+is ON or OFF. Select it to switch for future recordings. The live dictation
+overlay shows the setting captured when the recording started. The preference
+persists in `$XDG_STATE_HOME/dictate/postprocess` and defaults to `CLEANUP_LLM`
+until first toggled.
 
 ## Switch live providers
 

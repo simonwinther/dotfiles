@@ -314,6 +314,20 @@ unsafe extern "C" fn draw(
             "openai" => ("OPENAI", (1., 0.72, 0.4)),
             _ => ("UNKNOWN", (0.69, 0.7, 0.83)),
         };
+        if !o.view.revise {
+            label(
+                &cr,
+                if o.view.postprocess {
+                    "POSTPROCESS ON"
+                } else {
+                    "POSTPROCESS OFF"
+                },
+                width as f64 - 180.,
+                12.,
+                10.,
+                (0.75, 0.76, 0.87),
+            );
+        }
         label(&cr, provider, width as f64 - 60., 12., 10., color);
         let text = if o.view.transcript.is_empty() {
             if recording {

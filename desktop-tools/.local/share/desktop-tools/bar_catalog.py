@@ -222,6 +222,15 @@ def handle(args, *, preferences, config, data, cache, theme_directories, theme_p
                     menu = {**menu, "items": {label: command for label, command in menu.get("items", {}).items() if command != ["toggle", "touchpad"]}}
             entries = [{"id": label, "name": label, "command": command}
                        for label, command in menu.get("items", {}).items()]
+            if group == "toggle":
+                for entry in entries:
+                    if entry["command"] == ["exec", "dictate", "postprocess", "toggle"]:
+                        try:
+                            status = subprocess.run(["dictate", "postprocess"], capture_output=True,
+                                                    text=True, check=True, timeout=2).stdout.strip()
+                        except (OSError, subprocess.SubprocessError):
+                            status = ""
+                        entry["name"] += f" · {status}" if status in ("ON", "OFF") else " · Unavailable"
         elif kind == "controls":
             path = config / "desktop/bar-actions.json"
             entries = json.loads(path.read_text()) if path.is_file() else []
