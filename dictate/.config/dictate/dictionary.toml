@@ -4,6 +4,8 @@
 terms = [
   "PyTorch", "NumPy", "scikit-learn", "JAX",
   "CUDA", "LoRA", "Mostafa", "dotfiles",
+  "MRI", "FLAIR", "T1", "T2", "T1-weighted", "T2-weighted",
+  "T1ce", "T2-FLAIR", "DWI", "ADC", "SWI",
 ]
 
 # Previous full hint list; restore this block to roll back.
@@ -31,6 +33,20 @@ terms = [
 [replacements]
 "Mustafa" = "Mostafa"
 "our.files" = "our dotfiles"
+
+# MRI sequences and common dictated forms. A bare "flare" can be ordinary speech.
+"t one weighted" = "T1-weighted"
+"t two weighted" = "T2-weighted"
+"t1 weighted" = "T1-weighted"
+"t2 weighted" = "T2-weighted"
+"t two flare" = "T2-FLAIR"
+"t2 flare" = "T2-FLAIR"
+"flare sequence" = "FLAIR sequence"
+"flare sequences" = "FLAIR sequences"
+"flare image" = "FLAIR image"
+"flare images" = "FLAIR images"
+"flare modality" = "FLAIR modality"
+"flare was basically hidden when synthesizing" = "FLAIR was basically hidden when synthesizing"
 
 # Libraries and tools: mishearings, spacing, and preferred capitalization.
 "pie torch" = "PyTorch"

@@ -240,10 +240,10 @@ impl Processor {
         })
     }
     pub fn preview(&self, text: &str) -> String {
-        punctuation(text, &self.mode)
+        self.corrections.replace(&punctuation(text, &self.mode))
     }
     pub fn process(&self, text: &str) -> String {
-        let mut text = self.preview(text);
+        let mut text = punctuation(text, &self.mode);
         if self.cleanup {
             let mut collapsed = String::with_capacity(text.len());
             let mut spacing = false;
