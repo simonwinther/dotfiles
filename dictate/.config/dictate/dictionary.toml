@@ -6,6 +6,13 @@ terms = [
   "CUDA", "LoRA", "Mostafa", "dotfiles",
   "MRI", "FLAIR", "T1", "T2", "T1-weighted", "T2-weighted",
   "T1ce", "T2-FLAIR", "DWI", "ADC", "SWI",
+  "BraTS", "T1n", "T1c", "T2w", "T2f", "NIfTI",
+  "voxel", "voxelwise", "co-registration", "isotropic spacing",
+  "modality", "missing modality", "held-out modality", "modality dropout",
+  "synthesis", "cross-modality", "cross-modality synthesis",
+  "evaluation", "SSIM", "PSNR",
+  "FLAIR hyperintensity", "hyperintense", "hypointense",
+  "peritumoral edema", "enhancing tumor", "tumor core",
 ]
 
 # Previous full hint list; restore this block to roll back.
@@ -46,6 +53,7 @@ terms = [
 "flare image" = "FLAIR image"
 "flare images" = "FLAIR images"
 "flare modality" = "FLAIR modality"
+"flare hyperintensity" = "FLAIR hyperintensity"
 "flare was basically hidden when synthesizing" = "FLAIR was basically hidden when synthesizing"
 
 # Libraries and tools: mishearings, spacing, and preferred capitalization.
