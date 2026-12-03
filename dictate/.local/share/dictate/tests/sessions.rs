@@ -948,3 +948,74 @@ async fn revision_stop_never_ends_live_dictation() {
     desktop.idle().await;
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn live_llm_cleanup_removes_fillers_before_delivery() {
+    let (url, first, server) = realtime(Some("So, um, this is uh, a test.")).await;
+    let (responses_url, request) = responses("So, this is a test.\n").await;
+    let desktop = Desktop::new(
+        &url,
+        &format!("CLEANUP_LLM=1\nOPENAI_RESPONSES_URL={responses_url}"),
+    );
+    desktop.ok(&["live", "start"]).await;
+    timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    desktop.wait_audio_ms(100).await;
+    desktop.ok(&["live", "stop"]).await;
+    desktop.idle().await;
+    let sent = request.await.unwrap();
+    assert_eq!(sent["model"], "gpt-6-luna");
+    assert_eq!(sent["reasoning"]["effort"], "none");
+    assert_eq!(sent["service_tier"], "fast");
+    assert_eq!(
+        sent["input"],
+        "<transcript>\nSo, um, this is uh, a test.\n</transcript>"
+    );
+    assert_eq!(
+        fs::read_to_string(desktop.root.join("clipboard.txt")).unwrap(),
+        "So, this is a test."
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_llm_cleanup_falls_back_to_raw_transcript_on_error() {
+    let (url, first, server) = realtime(Some("Um, keep this text.")).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let responses_url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let fail_server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        let _ = stream.read(&mut buf).await;
+        let body = r#"{"error":{"message":"overloaded"}}"#;
+        let _ = stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await;
+    });
+    let desktop = Desktop::new(
+        &url,
+        &format!("CLEANUP_LLM=1\nOPENAI_RESPONSES_URL={responses_url}"),
+    );
+    desktop.ok(&["live", "start"]).await;
+    timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    desktop.wait_audio_ms(100).await;
+    desktop.ok(&["live", "stop"]).await;
+    desktop.idle().await;
+    assert_eq!(
+        fs::read_to_string(desktop.root.join("clipboard.txt")).unwrap(),
+        "Um, keep this text."
+    );
+    fail_server.await.unwrap();
+    server.await.unwrap();
+}

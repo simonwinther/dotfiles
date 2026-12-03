@@ -88,8 +88,13 @@ The Soniox backend uses `stt-rt-v6`, streams mono PCM16 at 24 kHz, and displays
 provisional tokens as they arrive. Confirmed tokens accumulate while provisional
 tokens are replaced, so revisions do not duplicate words. Stopping drains queued
 audio and sends end-of-stream immediately; only the completed transcript is
-copied and pasted. No additional cleanup request or artificial paste delay is
-added. Connection failures and finalization timeouts retain audio for the
+copied and pasted. Optional LLM filler cleanup (`CLEANUP_LLM=1`, enabled in
+`config.env`) sends the finished transcript through the same fast OpenAI
+Responses model as spoken revisions (`REVISE_MODEL`, default `gpt-6-luna`,
+`REVISE_REASONING=none`, `REVISE_SERVICE_TIER=fast`) to strip filler words and
+false starts while keeping meaning and terms intact; if that request fails, the
+raw transcript is delivered unchanged. Connection failures and finalization
+timeouts retain audio for the
 existing batch retry command; batch transcription still uses its original backend.
 Language hints, prompt context, personal vocabulary, and local corrections carry
 over. The live cost display estimates $0.002/minute for Soniox; token billing

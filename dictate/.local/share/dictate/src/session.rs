@@ -840,7 +840,8 @@ async fn pipeline(
     };
     let outcome:Result<()>=async{
         let duration;
-        let text;
+        let mut text;
+        let mut cached_transcript = false;
         if launch.retry {
             let saved=Recovery::load().context("No recovery recording")?;recovery_id=Some(saved.generation.clone());
             let copied=directory.join("recording.wav");
@@ -856,7 +857,7 @@ async fn pipeline(
             if !launch.language.is_empty(){c.set("OPENAI_LANGUAGES",&launch.language);c.set("OPENAI_LANGUAGE","");}
             {let mut s=state.lock().unwrap();s.audio_file=copied.clone();s.settings=c.snapshot();s.recording_ms=saved.recording_ms;s.save()?;}
             c.validate()?;let p=Processor::load(&c)?;network::batch_fields(&c,&p,"")?;phase(&state,&view,"processing")?;let _=ready.send(());duration=saved.recording_ms;
-            if let Some(cached)=saved.transcript.filter(|_|!changed){text=cached;}else{
+            if let Some(cached)=saved.transcript.filter(|_|!changed){text=cached;cached_transcript=true;}else{
                 let path=tokio::select!{r=audio::preprocess(&copied,duration,&c)=>r?,_=cancelled(&mut controls)=>return Ok(())};
                 text=tokio::select!{r=network::batch(&c,&p,"",&path)=>p.process(&r?),_=cancelled(&mut controls)=>return Ok(())};
             }
@@ -913,6 +914,33 @@ async fn pipeline(
             }
             storage::log(&c,&format!("event=done instruction_chars={} revised_chars={}",text.chars().count(),revised.chars().count()));
             return Ok(());
+        }
+        if c.yes("CLEANUP_LLM") && !cached_transcript {
+            let limit = c.millis("REVISE_MAX_CHARS") as usize;
+            let length = text.chars().count();
+            if length <= limit {
+                phase(&state, &view, "processing")?;
+                view.send_modify(|v| v.transcript = text.clone());
+                let cleaned = tokio::select! {
+                    r = network::cleanup(&c, &text) => Some(r),
+                    _ = cancelled(&mut controls) => None,
+                };
+                let Some(cleaned) = cleaned else {
+                    return Ok(());
+                };
+                match cleaned {
+                    Ok(cleaned) => text = cleaned.trim().to_owned(),
+                    Err(error) => storage::log(
+                        &c,
+                        &format!("event=cleanup_failed error={}", c.redact(&error.to_string())),
+                    ),
+                }
+            } else {
+                storage::log(
+                    &c,
+                    &format!("event=cleanup_skipped reason=too_long chars={length} limit={limit}"),
+                );
+            }
         }
         transcript=Some(text.clone());storage::replace_private(&c.path("LAST_TRANSCRIPT_FILE"),text.as_bytes())?;
         {let mut s=state.lock().unwrap();s.transcript=Some(text.clone());s.save()?;}

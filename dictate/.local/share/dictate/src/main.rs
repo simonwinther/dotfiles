@@ -187,6 +187,14 @@ async fn run() -> Result<()> {
                     c.get("REVISE_SERVICE_TIER")
                 }
             );
+            println!(
+                "Cleanup: {}",
+                if c.yes("CLEANUP_LLM") {
+                    format!("LLM ({})", c.get("REVISE_MODEL"))
+                } else {
+                    "local".into()
+                }
+            );
             for name in [
                 "ffmpeg",
                 "ffprobe",

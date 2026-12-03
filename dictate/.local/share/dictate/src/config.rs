@@ -36,6 +36,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("OPENAI_PROMPT", ""),
     ("OPENAI_KEYWORDS", ""),
     ("TEXT_CLEANUP", "1"),
+    ("CLEANUP_LLM", "0"),
     ("PUNCTUATION_MODE", "spoken"),
     ("RECORD_RATE", "16000"),
     ("RECORD_CHANNELS", "1"),
@@ -305,6 +306,7 @@ impl Config {
         }
         for key in [
             "TEXT_CLEANUP",
+            "CLEANUP_LLM",
             "SKIP_SILENCE",
             "KEEP_AUDIO",
             "FFMPEG_PREPROCESS",
