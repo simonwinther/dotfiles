@@ -98,7 +98,7 @@ setopt hist_ignore_space
 setopt hist_reduce_blanks
 
 __dotfiles_cached_init atuin "${ATUIN_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/atuin}/config.toml" \
-  init zsh --disable-up-arrow --disable-ctrl-r --disable-ai
+  init zsh --disable-ctrl-r --disable-ai
 # Atuin's init prepends its strategy again whenever this file is re-sourced.
 (( ${+ZSH_AUTOSUGGEST_STRATEGY} )) && typeset -gU ZSH_AUTOSUGGEST_STRATEGY
 unfunction __dotfiles_cached_init
