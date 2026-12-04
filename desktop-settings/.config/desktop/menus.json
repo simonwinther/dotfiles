@@ -123,6 +123,7 @@
   },
   "toggle": {
     "items": {
+      "󰊴  Gaming mode": ["exec", "gamer-mode", "toggle", "--keep-menu"],
       "󱄄  Automatic screensaver": ["toggle", "screensaver"],
       "󰔎  Night light": ["toggle", "nightlight"],
       "󱫖  Idle lock": ["toggle", "idle"],

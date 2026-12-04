@@ -4,7 +4,7 @@ application-state: 28/10/2026
 applications: 17/11/2026
 background-grid: 28/10/2026
 bash: 22/10/2026
-bin: 27/11/2026
+bin: 28/11/2026
 breakd: 26/10/2026
 chrome: 20/11/2026
 clipboard-picker: 02/11/2026
@@ -14,7 +14,7 @@ deployment: 17/11/2026
 desktop-bar: 26/11/2026
 desktop-ring: 17/11/2026
 desktop-search: 17/11/2026
-desktop-settings: 19/11/2026
+desktop-settings: 28/11/2026
 desktop-tools: 25/11/2026
 dictate: 17/11/2026
 ferry: 25/10/2026
