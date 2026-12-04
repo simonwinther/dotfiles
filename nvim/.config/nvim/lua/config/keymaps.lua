@@ -101,14 +101,39 @@ vim.keymap.set("n", "<leader>se", function()
 end, { desc = "Smart Find Files" })
 
 -----------------------------------------
---- Grep from Neovim's working directory
+--- Search the directory displayed in Oil or containing the current file
 -----------------------------------------
-local function grep_cwd()
-  Snacks.picker.grep({ cwd = vim.fn.getcwd() })
+local function grep_context()
+  if vim.bo.filetype == "oil" then
+    return require("oil").get_current_dir()
+  end
+
+  local file = vim.api.nvim_buf_get_name(0)
+  local zsh_dir = vim.fn.expand("~/.config/zsh")
+  if file == vim.fn.expand("~/.zshrc") then
+    file = zsh_dir .. "/core.zsh"
+  end
+  if vim.env.DOTFILES and vim.startswith(file, zsh_dir .. "/") and vim.fn.getftype(file) == "link" then
+    local source = vim.fs.joinpath(vim.env.DOTFILES, "zsh", file:sub(#vim.env.HOME + 2))
+    if vim.fn.filereadable(source) == 1 then
+      return vim.fs.dirname(source)
+    end
+  end
+  if file == zsh_dir .. "/core.zsh" then
+    return zsh_dir
+  end
 end
 
-vim.keymap.set("n", "<leader>/", grep_cwd, { desc = "Grep (cwd)" })
-vim.keymap.set("n", "<leader>sg", grep_cwd, { desc = "Grep (cwd)" })
+local function grep_cwd()
+  local dir = grep_context()
+  if not dir and vim.bo.buftype == "" and vim.api.nvim_buf_get_name(0) ~= "" then
+    dir = vim.fs.dirname(vim.api.nvim_buf_get_name(0))
+  end
+  Snacks.picker.grep({ cwd = dir or vim.fn.getcwd(), follow = dir and true, hidden = dir and true })
+end
+
+vim.keymap.set("n", "<leader>/", grep_cwd, { desc = "Grep current directory" })
+vim.keymap.set("n", "<leader>sg", grep_cwd, { desc = "Grep current directory" })
 
 -----------------------------------------
 --- Project-wide fuzzy grep
@@ -131,7 +156,8 @@ vim.keymap.set("n", "<leader>sg", grep_cwd, { desc = "Grep (cwd)" })
 -- )
 
 vim.keymap.set("n", "<leader>sf", function()
-  local cwd = LazyVim.root()
+  local dir = grep_context()
+  local cwd = dir or LazyVim.root()
   local picker_ignore = require("config.picker_ignore")
   local rg_opts = {
     "--column",
@@ -149,6 +175,7 @@ vim.keymap.set("n", "<leader>sf", function()
 
   require("fzf-lua").grep_project({
     cwd = cwd,
+    follow = dir and true,
     hidden = true,
     prompt = "Fuzzy Grep [content]> ",
     rg_opts = table.concat(rg_opts, " "),
