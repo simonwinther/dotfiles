@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Temporarily stop optional desktop services, preserving their previous state."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+# Keep input, sound, networking, locking, notifications and privilege prompts.
+# Order matters: stop dependents first; restore dependencies first.
+UNITS = (
+    "desktop-bar.service",
+    "desktop-search.service",
+    "desktop-wallpaper.service",
+    "desktop-awww.service",
+    "breakd.service",
+    "taildrop-receive.service",
+    "app-print\\x2dapplet@autostart.service",
+)
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(
+        ["systemctl", "--user", *args], capture_output=True, text=True, check=check
+    )
+
+
+def available_mib():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) // 1024
+    return 0
+
+
+def browser_is_windowless():
+    # If the compositor cannot be queried, preserve the browser.
+    try:
+        clients = json.loads(subprocess.check_output(
+            ["hyprctl", "-j", "clients"], text=True, timeout=5
+        ))
+        return not any(
+            "chrom" in (str(c.get("class", "")) + str(c.get("initialClass", ""))).lower()
+            for c in clients
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def save(path, state):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state))
+    temporary.replace(path)
+
+
+def system_mode(action):
+    helper = shutil.which('gamer-mode-system')
+    if not helper:
+        raise OSError('gamer-mode-system is unavailable; install the system configuration first')
+    subprocess.run(['sudo', '-n', str(Path(helper).resolve()), action], check=True)
+
+
+def enter_system_mode(path, state):
+    if not shutil.which('gamer-mode-system'):
+        return
+    state['system'] = True
+    save(path, state)
+    system_mode('on')
+
+
+def restore(path, state):
+    # Save progress after every successful restore so a failure can be retried.
+    if state.get('system'):
+        system_mode('off')
+        state['system'] = False
+        save(path, state)
+    for unit in list(reversed(state["units"])):
+        systemctl("start", unit)
+        state["units"].remove(unit)
+        save(path, state)
+    path.unlink()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("on", "off", "status", "toggle"))
+    parser.add_argument("--keep-menu", action="store_true",
+                        help="keep the bar and search running so gaming mode can be toggled from the menu")
+    parser.add_argument("--close-browser", action="store_true",
+                        help="also stop the managed Chromium service with open windows; save work first")
+    args = parser.parse_args()
+    if args.close_browser and args.action != "on":
+        parser.error("--close-browser is only valid with on")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        parser.error("XDG_RUNTIME_DIR is required; run as your desktop user, without sudo")
+    directory = Path(runtime) / "gamer-mode"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / "state.json"
+    with (directory / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.loads(path.read_text()) if path.exists() else None
+        if args.action == "toggle":
+            args.action = "off" if state else "on"
+        if args.action == "status":
+            print("Gaming mode: " + ("on" if state else "off"))
+            if state:
+                print("Stopped: " + ", ".join(state["units"]))
+                if state.get('system'):
+                    system_mode('status')
+        elif args.action == "off":
+            if state:
+                restore(path, state)
+            print("Gaming mode off; previous services restored.")
+        elif state:
+            enter_system_mode(path, state)
+            printer = 'app-print\\x2dapplet@autostart.service'
+            if printer not in state['units'] and not systemctl(
+                    'is-active', '--quiet', printer, check=False).returncode:
+                state['units'].append(printer)
+                save(path, state)
+                systemctl('stop', printer)
+            print("Gaming mode is already on; use off before changing options.")
+        else:
+            before = available_mib()
+            units = [unit for unit in UNITS if not (args.keep_menu and unit in (
+                "desktop-bar.service", "desktop-search.service"
+            ))]
+            if args.close_browser or browser_is_windowless():
+                units.append("desktop-browser.service")
+            else:
+                print("Keeping Chromium: open windows or unavailable window information.")
+            state = {"units": []}
+            save(path, state)
+            try:
+                enter_system_mode(path, state)
+                for unit in units:
+                    if systemctl("is-active", "--quiet", unit, check=False).returncode:
+                        continue
+                    enabled = systemctl("is-enabled", unit, check=False).stdout.strip()
+                    if enabled in ("masked", "masked-runtime"):
+                        continue
+                    # Journal intent before changing anything, for recovery after interruption.
+                    state["units"].append(unit)
+                    save(path, state)
+                    systemctl("stop", unit)
+            except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+                print("Entering gaming mode failed; restoring services.", file=sys.stderr)
+                restore(path, state)
+                raise
+            after = available_mib()
+            print(f"Gaming mode on. Available RAM: {after} MiB ({after - before:+d} MiB).")
+            print("Close unused browsers, editors and other apps for larger savings.")
+            print("Restore with: gamer-mode off")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        print(f"gamer-mode: {error}", file=sys.stderr)
+        sys.exit(1)
