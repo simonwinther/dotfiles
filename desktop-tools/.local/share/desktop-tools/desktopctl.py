@@ -2084,6 +2084,12 @@ def dispatch(command, args):
     elif command == "audio":
         if args == ["mic-mute"]:
             run(["wpctl", "set-mute", "@DEFAULT_SOURCE@", "toggle"])
+            muted = "[MUTED]" in run(["wpctl", "get-volume", "@DEFAULT_SOURCE@"], capture=True).stdout
+            run(["notify-send", "--app-name=Microphone", "--expire-time=2000",
+                 "--hint=string:x-canonical-private-synchronous:microphone-mute",
+                 "--hint=boolean:transient:true",
+                 "--icon=microphone-sensitivity-muted-symbolic" if muted else "--icon=audio-input-microphone-symbolic",
+                 "Microphone muted" if muted else "Microphone unmuted"], check=False)
         elif args == ["switch"]:
             sinks = run(["pactl", "list", "short", "sinks"], capture=True).stdout.splitlines()
             current = run(["pactl", "get-default-sink"], capture=True).stdout.strip()
