@@ -35,6 +35,7 @@
 
   // Python and notebooks
   "python.languageServer": "Pylance",
+  "python.useEnvironmentsExtension": false,
   "python.analysis.typeCheckingMode": "standard",
   "python.analysis.indexing": true,
   "python.analysis.autoImportCompletions": true,
