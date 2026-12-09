@@ -80,6 +80,63 @@
   "vim.useSystemClipboard": false,
   "vim.hlsearch": true,
 
+  // Space opens the leader menu in Normal and Visual modes.
+  "vim.leader": "<space>",
+  "vim.normalModeKeyBindingsNonRecursive": [
+    {
+      "before": [
+        "<space>"
+      ],
+      "commands": [
+        "whichkey.show"
+      ]
+    }
+  ],
+  "vim.visualModeKeyBindingsNonRecursive": [
+    {
+      "before": [
+        "<space>"
+      ],
+      "commands": [
+        "whichkey.show"
+      ]
+    }
+  ],
+  "whichkey.bindings": [
+    {
+      "key": "a",
+      "name": "Agent",
+      "type": "bindings",
+      "bindings": [
+        {
+          "key": "i",
+          "name": "Copilot: inline edit",
+          "type": "command",
+          "command": "inlineChat.start"
+        },
+        {
+          "key": "q",
+          "name": "Copilot: quick chat popup",
+          "type": "command",
+          "command": "workbench.action.quickchat.toggle"
+        },
+        {
+          "key": "a",
+          "name": "Copilot: agent chat",
+          "type": "command",
+          "command": "workbench.action.chat.openagent"
+        },
+        {
+          "key": "c",
+          "name": "Codex: open sidebar",
+          "type": "command",
+          "command": "chatgpt.openSidebar"
+        }
+      ]
+    }
+  ],
+  "inlineChat.askInChat": false,
+
   // Git and Copilot
   "git.enableSmartCommit": true,
   "git.ignoreMissingGitWarning": true,
