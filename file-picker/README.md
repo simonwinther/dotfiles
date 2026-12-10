@@ -4,7 +4,8 @@
 in Vim normal mode. Cached filenames appear immediately while a background
 scan refreshes the list, with the newest files first.
 
-- **/** filters the PDF filenames. **Enter** opens the selected PDF.
+- **/** filters the PDF filenames. **Ctrl+J** moves down one result and
+  **Ctrl+K** moves up, including while typing a filter. **Enter** opens the selected PDF.
 - **Space s** searches inside PDFs. Type a phrase such as
   `non-maximum supression` to see each matching page, filename and passage.
 - **Space c** copies the selected PDF as a file you can paste, including from

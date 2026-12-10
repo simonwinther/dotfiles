@@ -1229,6 +1229,23 @@ mod tests {
     }
 
     #[test]
+    fn pdf_ctrl_j_and_k_move_the_selection_while_filtering() {
+        let mut picker = fixture(&["/a.pdf".into(), "/b.pdf".into()]);
+        picker.options.pdf = true;
+        picker.query = "pdf".into();
+        picker.cursor = 1;
+        for (key, selected) in [('j', 1), ('k', 0)] {
+            picker
+                .key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL))
+                .unwrap();
+            assert_eq!(picker.selected, selected);
+            assert_eq!(picker.query, "pdf");
+            assert_eq!(picker.cursor, 1);
+            assert!(picker.mode == Mode::Insert);
+        }
+    }
+
+    #[test]
     fn unicode_query_editing_and_paste_cannot_inject_terminal_controls() {
         let mut picker = fixture(&[]);
         picker.insert("aø\x1b\nb");

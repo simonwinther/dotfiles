@@ -27,6 +27,13 @@ impl Mode {
             if *self == Self::PendingG {
                 *self = Self::Normal;
             }
+            if key.modifiers == KeyModifiers::CONTROL {
+                key.code = match key.code {
+                    KeyCode::Char('j') => KeyCode::Down,
+                    KeyCode::Char('k') => KeyCode::Up,
+                    code => code,
+                };
+            }
             return Some(key);
         }
         if *self == Self::Insert {
