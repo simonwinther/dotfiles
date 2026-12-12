@@ -25,7 +25,7 @@ and task creation. Ctrl+Y activates a result while keeping the picker open.
 
 Ctrl+J/K moves down/up, Ctrl+D/U moves half a page, and Enter opens the selected
 result. Dashboard and clipboard navigation also support plain hjkl. In the
-clipboard grid Ctrl+H/J/K/L also navigates, and `/` or `i` enters search. The
+clipboard list Ctrl+H/J/K/L also navigates, and `/` or `i` enters search. The
 dashboard retains `/` or Ctrl+L for search. `?` opens help for the current page. Escape returns through the
 menu stack before closing the root. Super+Ctrl+D toggles the dashboard, and the
 existing hover interaction remains available.
@@ -79,9 +79,11 @@ output or microphone slider adjusts that channel, including after hover opens it
 
 Alt+V and the Clipboard tab open history inside either style. The Rust
 `desktop-search` daemon collects history; the bar shares the clipboard picker's
-Rust history and guarded paste backend without loading GTK. Search filters the
-four-column grid. In navigation mode, arrows or hjkl move, Space selects in order,
-and p previews immediately. Ctrl+Tab changes All, Images and Text. Enter pastes,
+Rust history and guarded paste backend without loading GTK. The history list
+uses about 35% of the content area. Hover, scroll over the list or use arrows
+or hjkl to update the preview on the right. Click or press Space to select in order. Scroll over text or use Page
+Up/Down to read the preview. The expand button, p or Ctrl+Space toggles the
+full-width preview. Ctrl+Tab changes All, Images and Text. Enter pastes,
 Ctrl+Enter copies, and Ctrl+Shift+Enter copies image file links. Ctrl+P pins or
 unpins, Delete removes an unpinned item, and Ctrl+R refreshes. Batch paste checks
 the destination before every item and stops if focus changes. Closing releases

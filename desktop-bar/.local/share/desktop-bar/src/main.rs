@@ -92,6 +92,8 @@ use wayland_protocols::{
 
 struct Bar {
     canvas: Canvas,
+    clipboard_size: (u32, u32),
+    menu_size: (u32, u32),
     view: render::View,
     layer: LayerSurface,
     output: wl_output::WlOutput,
@@ -997,10 +999,11 @@ impl App {
                     return;
                 }
             }
-            shell::Reply::Images(id, requested, images)
+            shell::Reply::Images(id, requested, images, complete)
                 if id == model.generation && requested == model.requested =>
             {
-                model.images = images
+                model.images_pending = !complete;
+                model.images = images;
             }
             _ => return,
         }
@@ -1243,6 +1246,25 @@ impl App {
                 && let Kind::Shell(model) = &mut f.panel.kind
                 && model.page == shell::Page::Clipboard
             {
+                if matches!(event.keysym, Keysym::Next | Keysym::Prior) {
+                    if let Some(&index) = model.filtered.get(model.selected) {
+                        let amount =
+                            model.clipboard.layout().lines().saturating_sub(1).max(1) as i32;
+                        let steps = if event.keysym == Keysym::Next {
+                            amount
+                        } else {
+                            -amount
+                        };
+                        model.clipboard.scroll_preview(
+                            &model.entries[index],
+                            steps,
+                            &mut self.text,
+                            self.theme.scale * f.canvas.scale,
+                        );
+                    }
+                    f.canvas.request(f.window.wl_surface(), &self.qh);
+                    return;
+                }
                 clipboard::key(
                     model,
                     event.keysym,
@@ -1644,6 +1666,11 @@ impl App {
     ) {
         if let Kind::Shell(model) = &mut kind {
             model.sync_media(&self.data);
+            if model.page == shell::Page::Clipboard {
+                model.clipboard.size = self.bars[index].clipboard_size;
+                model.clipboard.reveal(model.selected, model.filtered.len());
+                self.shell.images(model);
+            }
         }
         self.hover_generation = self.hover_generation.wrapping_add(1);
         self.hover_pending = None;
@@ -1735,12 +1762,7 @@ impl App {
         let (w, h) = if self.theme.motion() {
             (bar.canvas.width, bar.canvas.height)
         } else {
-            (
-                (880.0 * self.theme.scale)
-                    .round()
-                    .min(bar.canvas.width as f32) as u32,
-                (560.0 * self.theme.scale).round() as u32,
-            )
+            bar.menu_size
         };
         let closed = if self.theme.motion() {
             (group.w + 32.0, group.h + 16.0)
@@ -1889,24 +1911,56 @@ impl App {
                 continue;
             }
             let motion = self.theme.motion() && !self.theme.minimal(&name);
-            let width = info
-                .logical_size
-                .map(|s| s.0)
-                .unwrap_or_else(|| {
-                    info.modes
-                        .iter()
-                        .find(|m| m.current)
-                        .map(|m| m.dimensions.0 / info.scale_factor.max(1))
-                        .unwrap_or(1920)
-                })
-                .max(1) as u32;
-            let width = if motion {
-                width.min((960.0 * self.theme.scale).round() as u32)
+            let (logical_w, logical_h) = info.logical_size.unwrap_or_else(|| {
+                let scale = info.scale_factor.max(1);
+                info.modes
+                    .iter()
+                    .find(|mode| mode.current)
+                    .map(|mode| (mode.dimensions.0 / scale, mode.dimensions.1 / scale))
+                    .unwrap_or((1920, 1080))
+            });
+            let screen = (logical_w.max(1) as u32, logical_h.max(1) as u32);
+            let scale = self.theme.scale;
+            let clipboard_size = clipboard::output_size(screen.0, screen.1, scale);
+            // Reserve room once for any page, including a clipboard reached
+            // via Tab. Only the painted morph receives pointer events.
+            let min_width = if motion { 960 } else { 880 };
+            let menu_size = (
+                (((clipboard_size.0 + 32).max(min_width) as f32 * scale).round() as u32)
+                    .min(screen.0),
+                (((clipboard_size.1 + 16).max(560) as f32 * scale).round() as u32).min(screen.1),
+            );
+            let (width, height) = if motion {
+                menu_size
             } else {
-                width
+                (screen.0, (56.0 * scale).round() as u32)
             };
-            let height = ((if motion { 560.0 } else { 56.0 }) * self.theme.scale).round() as u32;
             if let Some(bar) = self.bars.iter_mut().find(|bar| bar.output == output) {
+                if (bar.menu_size != menu_size || bar.clipboard_size != clipboard_size)
+                    && let Some(f) = self
+                        .floating
+                        .as_mut()
+                        .filter(|f| f.name == name && f.morph.is_some())
+                {
+                    if let Kind::Shell(model) = &mut f.panel.kind
+                        && model.page == shell::Page::Clipboard
+                    {
+                        model.clipboard.size = clipboard_size;
+                        model.clipboard.reveal(model.selected, model.filtered.len());
+                        self.shell.images(model);
+                    }
+                    match &f.window {
+                        FloatingWindow::Root(surface) => {
+                            f.canvas
+                                .resize(surface, width, height, bar.canvas.scale, &self.shm);
+                        }
+                        FloatingWindow::Overlay(layer) => layer.set_size(menu_size.0, menu_size.1),
+                        _ => {}
+                    }
+                    f.canvas.request(f.window.wl_surface(), &self.qh);
+                }
+                bar.clipboard_size = clipboard_size;
+                bar.menu_size = menu_size;
                 bar.minimal = self.theme.minimal(&name);
                 let surface = bar.surface().clone();
                 if bar
@@ -1915,14 +1969,7 @@ impl App {
                 {
                     bar.view.force = true;
                 }
-                bar.layer.set_size(
-                    if motion { width } else { 0 },
-                    if motion {
-                        (560.0 * self.theme.scale).round() as u32
-                    } else {
-                        height
-                    },
-                );
+                bar.layer.set_size(if motion { width } else { 0 }, height);
                 bar.layer
                     .set_layer(if self.preview || (self.theme.motion() && !bar.minimal) {
                         Layer::Overlay
@@ -1992,6 +2039,8 @@ impl App {
             layer.commit();
             self.bars.push(Bar {
                 canvas,
+                clipboard_size,
+                menu_size,
                 view: render::View::new(motion),
                 layer,
                 output,
@@ -3177,21 +3226,16 @@ impl App {
             }
             if model.page == shell::Page::Clipboard {
                 model.clipboard.searching = y < 48.0;
-                if (50.0..76.0).contains(&y) && (19.0..277.0).contains(&x) {
-                    model.clipboard.category = [
-                        clipboard::Category::All,
-                        clipboard::Category::Images,
-                        clipboard::Category::Text,
-                    ][((x - 19.0) / 86.0) as usize];
+                let layout = model.clipboard.layout();
+                if let Some(category) = clipboard::Layout::category_at(x, y) {
+                    model.clipboard.category = category;
                     model.filter();
+                } else if layout.expand().contains(x, y) && !model.filtered.is_empty() {
+                    model.clipboard.toggle_preview();
                 } else if let Some(index) = model.hit(x, y, model.size().0 as f32) {
-                    model.selected = index;
-                    model.cursor.snap(index as f32);
-                    let id = model.entries[model.filtered[index]].id.clone();
-                    model.clipboard.toggle(&id);
-                } else if y > 410.0 && x >= 480.0 {
-                    self.activate();
-                    return;
+                    model.navigate(index as i32 - model.selected as i32);
+                    let id = &model.entries[model.filtered[index]].id;
+                    model.clipboard.toggle(id);
                 }
                 self.shell.images(model);
                 f.canvas.request(f.window.wl_surface(), &self.qh);
@@ -3738,8 +3782,7 @@ impl PointerHandler for App {
                                     && let Some(index) = model.hit(x, y, model.size().0 as f32)
                                     && model.selected != index
                                 {
-                                    model.selected = index;
-                                    model.cursor.snap(index as f32);
+                                    model.navigate(index as i32 - model.selected as i32);
                                     self.shell.images(model);
                                     changed = true;
                                 }
@@ -3800,15 +3843,29 @@ impl PointerHandler for App {
                             scroll_audio(module, steps);
                             continue;
                         }
+                        let (x, y) = self.content_position(x, y);
                         if let Some(f) = &mut self.floating {
                             match &mut f.panel.kind {
+                                Kind::Shell(model) if model.page == shell::Page::Clipboard => {
+                                    let layout = model.clipboard.layout();
+                                    if layout.preview.contains(x, y) {
+                                        if let Some(&index) = model.filtered.get(model.selected) {
+                                            model.clipboard.scroll_preview(
+                                                &model.entries[index],
+                                                steps * 3,
+                                                &mut self.text,
+                                                self.theme.scale * f.canvas.scale,
+                                            );
+                                        }
+                                    } else if layout.history.contains(x, y) {
+                                        model.navigate(steps);
+                                        self.shell.images(model);
+                                    }
+                                }
                                 Kind::Shell(model) => {
                                     model.navigate(
                                         steps
-                                            * if matches!(
-                                                model.page,
-                                                shell::Page::Controls | shell::Page::Clipboard
-                                            ) {
+                                            * if model.page == shell::Page::Controls {
                                                 4
                                             } else {
                                                 1

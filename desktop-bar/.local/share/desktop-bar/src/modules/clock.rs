@@ -8,12 +8,30 @@ pub fn now() -> u64 {
 pub fn until_minute() -> Duration {
     Duration::from_secs(60 - now() % 60)
 }
-pub fn format(pattern: &str) -> String {
+fn local_now() -> libc::tm {
     let time = now() as libc::time_t;
     let mut tm = unsafe { std::mem::zeroed() };
     unsafe {
         libc::localtime_r(&time, &mut tm);
     }
+    tm
+}
+pub fn format(pattern: &str) -> String {
+    format_local(&local_now(), pattern)
+}
+pub fn local_dates() -> (String, String) {
+    let mut tm = local_now();
+    let today = format_local(&tm, "%d %b %Y");
+    // Use local calendar days even across daylight saving transitions.
+    tm.tm_mday -= 1;
+    tm.tm_hour = 12;
+    tm.tm_isdst = -1;
+    unsafe {
+        libc::mktime(&mut tm);
+    }
+    (today, format_local(&tm, "%d %b %Y"))
+}
+fn format_local(tm: &libc::tm, pattern: &str) -> String {
     let Ok(pattern) = std::ffi::CString::new(pattern) else {
         return String::new();
     };
@@ -23,17 +41,13 @@ pub fn format(pattern: &str) -> String {
             buffer.as_mut_ptr().cast(),
             buffer.len(),
             pattern.as_ptr(),
-            &tm,
+            tm,
         )
     };
     String::from_utf8_lossy(&buffer[..length]).into_owned()
 }
 pub fn calendar(offset: i32) -> (String, Vec<(String, bool)>) {
-    let time = now() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&time, &mut tm);
-    }
+    let mut tm = local_now();
     let today = tm.tm_mday;
     tm.tm_mday = 1;
     tm.tm_mon += offset;

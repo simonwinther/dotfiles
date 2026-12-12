@@ -7,14 +7,14 @@ use std::{
 
 /// Returns the cached thumbnail for `source`, or `None` when desktopctl must
 /// generate it. The key matches desktopctl's `thumbnail()` exactly.
-pub fn cached(source: &str, fit: bool) -> Option<tiny_skia::Pixmap> {
-    let target = path(source, fit)?;
+pub fn cached(source: &str, mode: &str) -> Option<tiny_skia::Pixmap> {
+    let target = path(source, mode)?;
     let image = crate::assets::png(&target)?;
     touch(&target);
     Some(image)
 }
 
-fn path(source: &str, fit: bool) -> Option<PathBuf> {
+fn path(source: &str, mode: &str) -> Option<PathBuf> {
     let source = std::fs::canonicalize(source).ok()?;
     let metadata = source.metadata().ok()?;
     let source = source.to_str()?;
@@ -22,7 +22,11 @@ fn path(source: &str, fit: bool) -> Option<PathBuf> {
     let identity = format!(
         "{source}:{mtime_ns}:{}{}",
         metadata.size(),
-        if fit { ":fit" } else { "" }
+        if mode.is_empty() {
+            String::new()
+        } else {
+            format!(":{mode}")
+        }
     );
     Some(directory()?.join(format!("{}.png", hex(&sha256(identity.as_bytes())))))
 }
@@ -144,7 +148,7 @@ mod tests {
             metadata.mtime() as i128 * 1_000_000_000 + metadata.mtime_nsec() as i128
         );
         let expected = hex(&sha256(identity.as_bytes())) + ".png";
-        let path = path(source.to_str().unwrap(), true).unwrap();
+        let path = path(source.to_str().unwrap(), "fit").unwrap();
         assert_eq!(path.file_name().unwrap().to_str().unwrap(), expected);
     }
 }

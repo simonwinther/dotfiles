@@ -11,14 +11,14 @@ clipboard-picker: 02/11/2026
 cluster: 22/11/2026
 code: 09/12/2026
 deployment: 17/11/2026
-desktop-bar: 26/11/2026
+desktop-bar: 12/12/2026
 desktop-ring: 17/11/2026
 desktop-search: 17/11/2026
 desktop-settings: 05/12/2026
-desktop-tools: 09/12/2026
+desktop-tools: 12/12/2026
 dictate: 03/12/2026
 ferry: 25/10/2026
-file-picker: 03/12/2026
+file-picker: 10/12/2026
 ghostty: 22/10/2026
 git: 25/11/2026
 hendrix: 22/11/2026
@@ -30,7 +30,7 @@ nautilus: 17/11/2026
 nvim: 03/12/2026
 obs: 17/11/2026
 oh-my-posh: 22/10/2026
-pdf-picker: 03/12/2026
+pdf-picker: 10/12/2026
 roblox-dev: 17/11/2026
 tmux: 21/11/2026
 wallpapers: 22/10/2026

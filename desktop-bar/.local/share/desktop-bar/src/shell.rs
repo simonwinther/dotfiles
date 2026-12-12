@@ -178,8 +178,9 @@ pub struct Model {
     pub selected: usize,
     pub loading: bool,
     pub error: String,
-    pub images: HashMap<String, Arc<tiny_skia::Pixmap>>,
-    pub requested: Vec<String>,
+    pub images: Images,
+    pub requested: Vec<ImageKey>,
+    pub images_pending: bool,
     pub cursor: Spring,
     pub clipboard: crate::clipboard::State,
     pub section: usize,
@@ -331,6 +332,7 @@ impl Model {
             error: String::new(),
             images: HashMap::new(),
             requested: vec![],
+            images_pending: false,
             cursor: Spring::new(0.0, 23.0, 0.86),
             clipboard: crate::clipboard::State::default(),
             section: 0,
@@ -367,7 +369,7 @@ impl Model {
             Page::Controls => (560, if self.media_visible { 360 } else { 296 }),
             Page::Themes => (680, 184),
             Page::Wallpapers => (760, 210),
-            Page::Clipboard => (760, 448),
+            Page::Clipboard => self.clipboard.size,
             Page::Styles => (600, 210),
         }
     }
@@ -440,11 +442,20 @@ impl Model {
         }
         self.selected = 0;
         self.cursor.snap(0.0);
+        if self.page == Page::Clipboard {
+            self.clipboard.first = 0;
+            self.clipboard.scroll = 0;
+        }
     }
     pub fn navigate(&mut self, amount: i32) {
+        let before = self.selected;
         self.selected = (self.selected as i32 + amount)
             .clamp(0, self.filtered.len().saturating_sub(1) as i32)
             as usize;
+        if self.page == Page::Clipboard && before != self.selected {
+            self.clipboard.scroll = 0;
+            self.clipboard.reveal(self.selected, self.filtered.len());
+        }
         if self.page.gallery() {
             self.cursor.target = self.selected as f32;
         } else {
@@ -454,7 +465,7 @@ impl Model {
     pub fn half_page(&self) -> i32 {
         match self.page {
             Page::Controls => 8,
-            Page::Clipboard => 4,
+            Page::Clipboard => (self.clipboard.layout().rows / 2).max(1) as i32,
             page if page.gallery() => 2,
             _ => 3,
         }
@@ -549,28 +560,39 @@ impl Model {
             self.query.clear();
         }
     }
-    pub fn visible_images(&self) -> Vec<(String, ImageKind)> {
-        let start = if self.page.gallery() {
-            self.selected.saturating_sub(3)
-        } else if self.page == Page::Clipboard {
-            if self.clipboard.preview {
-                self.selected
-            } else {
-                (self.selected / 4).saturating_sub(1) * 4
+    pub fn visible_images(&self) -> Vec<ImageKey> {
+        if self.page == Page::Clipboard {
+            let mut images = Vec::new();
+            if let Some(&index) = self.filtered.get(self.selected) {
+                let image = &self.entries[index].image;
+                if !image.is_empty() {
+                    images.push((image.clone(), ImageKind::ClipboardPreview));
+                }
             }
-        } else {
-            self.selected.saturating_sub(5)
-        };
+            if !self.clipboard.preview {
+                for &index in self
+                    .filtered
+                    .iter()
+                    .skip(self.clipboard.first)
+                    .take(self.clipboard.layout().rows)
+                {
+                    let image = &self.entries[index].image;
+                    if !image.is_empty() {
+                        images.push((image.clone(), ImageKind::Clipboard));
+                    }
+                }
+            }
+            return images;
+        }
+        let start = self
+            .selected
+            .saturating_sub(if self.page.gallery() { 3 } else { 5 });
         let mut images: Vec<_> = self
             .filtered
             .iter()
             .enumerate()
             .skip(start)
-            .take(if self.page == Page::Clipboard {
-                if self.clipboard.preview { 1 } else { 8 }
-            } else {
-                9
-            })
+            .take(9)
             .filter_map(|(position, &index)| {
                 let path = &self.entries[index].image;
                 (!path.is_empty()).then(|| {
@@ -579,7 +601,6 @@ impl Model {
                         path.clone(),
                         match self.page {
                             Page::Wallpapers => ImageKind::Wallpaper,
-                            Page::Clipboard => ImageKind::Clipboard,
                             _ => ImageKind::Icon,
                         },
                     )
@@ -594,10 +615,11 @@ impl Model {
     }
     pub fn hit(&self, x: f32, y: f32, width: f32) -> Option<usize> {
         if self.page == Page::Clipboard {
-            if self.clipboard.preview {
-                return None;
-            }
-            crate::clipboard::hit(x, y, self.selected).filter(|&index| index < self.filtered.len())
+            self.clipboard
+                .layout()
+                .hit(x, y)
+                .map(|row| row + self.clipboard.first)
+                .filter(|&index| index < self.filtered.len())
         } else if self.page.gallery() {
             if !(60.0..self.size().1 as f32 - 38.0).contains(&y) {
                 return None;
@@ -650,7 +672,11 @@ impl Model {
         let (width, height) = self.size();
         let (w, h) = (width as f32, height as f32);
         let fg = t.text().alpha(opacity);
-        let dim = t.dim().alpha(opacity);
+        let dim = if self.page == Page::Clipboard {
+            fg.alpha(0.84)
+        } else {
+            t.dim().alpha(opacity)
+        };
         let tile_widths: Vec<_> = if self.page == Page::Controls {
             self.entries
                 .iter()
@@ -687,12 +713,16 @@ impl Model {
             .notice
             .as_ref()
             .filter(|notice| self.page == Page::Audio && !notice.expired());
+        if self.page == Page::Clipboard && self.clipboard.searching {
+            draw::rounded(
+                p,
+                Rect::new(16.0, 11.0, w - 212.0, 34.0).scale(s),
+                9.0 * s,
+                t.accent().alpha(0.12),
+            );
+        }
         let clip = Rect::new(20.0, 8.0, w - 40.0, h - 16.0).scale(s);
-        let mut line =
-            |p: &mut tiny_skia::Pixmap, value: &str, x: f32, y: f32, size: f32, color: Color| {
-                text.draw_clipped(p, value, x * s, y * s, size * s, color, clip)
-            };
-        line(p, "", 26.0, 34.0, 13.0, dim);
+        text.draw_clipped(p, "", 26.0 * s, 34.0 * s, 13.0 * s, dim, clip);
         let search = if self.query.is_empty() && self.page == Page::Reminder {
             "Minutes and message…".into()
         } else if self.query.is_empty() && self.page == Page::Picker {
@@ -704,14 +734,19 @@ impl Model {
         } else {
             self.query.clone()
         };
-        line(
-            p,
-            &search,
-            50.0,
-            34.0,
-            13.0,
-            if self.query.is_empty() { dim } else { fg },
-        );
+        let search_color = if self.query.is_empty() { dim } else { fg };
+        if self.page == Page::Clipboard {
+            let size = 15.0 * s;
+            let clip = Rect::new(50.0, 10.0, w - 254.0, 36.0).scale(s);
+            let x = clip.x - (text.width(&search, size) - clip.w).max(0.0);
+            text.draw_clipped(p, &search, x, 34.0 * s, size, search_color, clip);
+        } else {
+            text.draw_clipped(p, &search, 50.0 * s, 34.0 * s, 13.0 * s, search_color, clip);
+        }
+        let mut line =
+            |p: &mut tiny_skia::Pixmap, value: &str, x: f32, y: f32, size: f32, color: Color| {
+                text.draw_clipped(p, value, x * s, y * s, size * s, color, clip)
+            };
         if self
             .picker
             .as_ref()
@@ -770,6 +805,10 @@ impl Model {
                 if *page == self.page { fg } else { dim },
             );
         }
+        if self.page == Page::Clipboard {
+            crate::clipboard::draw(self, p, text, t, s, opacity);
+            return;
+        }
         if self.loading {
             line(p, "Loading…", 26.0, 98.0, 13.0, dim);
         } else if self.filtered.is_empty() {
@@ -785,21 +824,6 @@ impl Model {
                 13.0,
                 dim,
             );
-        }
-        if self.page == Page::Clipboard {
-            crate::clipboard::draw(
-                &self.clipboard,
-                &self.entries,
-                &self.filtered,
-                self.selected,
-                &self.images,
-                p,
-                text,
-                t,
-                s,
-                opacity,
-            );
-            return;
         }
         if self.page.gallery() {
             let card_width = if self.page == Page::Styles {
@@ -835,7 +859,10 @@ impl Model {
                     draw::outline(p, card, 13.0 * s, 1.5 * s, t.accent().alpha(opacity));
                 }
                 if self.page == Page::Wallpapers {
-                    if let Some(image) = self.images.get(&entry.image) {
+                    if let Some(image) = self
+                        .images
+                        .get(&(entry.image.clone(), ImageKind::Wallpaper))
+                    {
                         let transform = tiny_skia::Transform::from_scale(
                             (card_width - 4.0) * s / image.width() as f32,
                             82.0 * s / image.height() as f32,
@@ -995,7 +1022,8 @@ impl Model {
                         &entry.icon
                     };
                     line(p, icon, 36.0, y + 25.0, 13.0, icon_color);
-                } else if let Some(image) = self.images.get(&entry.image) {
+                } else if let Some(image) = self.images.get(&(entry.image.clone(), ImageKind::Icon))
+                {
                     let transform = tiny_skia::Transform::from_scale(
                         23.0 * s / image.width() as f32,
                         23.0 * s / image.height() as f32,
@@ -1200,19 +1228,22 @@ pub enum Reply {
     Catalog(u64, Result<Vec<Entry>, String>),
     Search(u64, u64, Result<Vec<Entry>, String>),
     Filtered(u64, u64, Vec<usize>),
-    Images(u64, Vec<String>, HashMap<String, Arc<tiny_skia::Pixmap>>),
+    Images(u64, Vec<ImageKey>, Images, bool),
     ClipboardAction(u64, Result<Option<Vec<Entry>>, String>),
     NativeAction(u64, Result<(), String>),
 }
-#[derive(Clone, Copy)]
+pub type ImageKey = (String, ImageKind);
+pub type Images = HashMap<ImageKey, Arc<tiny_skia::Pixmap>>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ImageKind {
     Icon,
     Wallpaper,
     Clipboard,
+    ClipboardPreview,
 }
 enum Job {
     Load(u64, String),
-    Images(u64, u64, Vec<(String, ImageKind)>),
+    Images(u64, u64, Vec<ImageKey>),
     Clear(u64),
 }
 fn run_native_actions(
@@ -1314,7 +1345,7 @@ impl Service {
             .name("bar-catalog".into())
             .spawn(move || {
                 let mut cached_generation = 0;
-                let mut decoded_images: HashMap<String, Arc<tiny_skia::Pixmap>> = HashMap::new();
+                let mut decoded_images = Images::new();
                 while let Ok(job) = receiver.recv() {
                     match job {
                         Job::Load(id, provider) if id == current.load(Ordering::Relaxed) => {
@@ -1346,42 +1377,28 @@ impl Service {
                             if id == current.load(Ordering::Relaxed)
                                 && revision == latest_images.load(Ordering::Relaxed) =>
                         {
-                            let requested: Vec<String> =
-                                paths.iter().map(|(path, _)| path.clone()).collect();
+                            let requested = paths.clone();
                             if cached_generation != id {
                                 decoded_images.clear();
                                 cached_generation = id;
                             }
                             decoded_images.retain(|path, _| requested.contains(path));
                             let mut images = decoded_images.clone();
-                            if !images.is_empty() {
-                                let _ = sender.send(Update::Shell(Reply::Images(
-                                    id,
-                                    requested.clone(),
-                                    images.clone(),
-                                )));
-                            }
-                            for (path, kind) in paths.into_iter().take(9) {
+                            for key in paths {
+                                let (path, kind) = &key;
                                 if id != current.load(Ordering::Relaxed)
                                     || revision != latest_images.load(Ordering::Relaxed)
                                 {
                                     break;
                                 }
-                                if images.contains_key(&path) {
+                                if images.contains_key(&key) {
                                     continue;
                                 }
-                                let image = if matches!(
-                                    kind,
-                                    ImageKind::Wallpaper | ImageKind::Clipboard
-                                ) {
-                                    match load_thumbnail(
-                                        &path,
-                                        matches!(kind, ImageKind::Clipboard),
-                                        || {
-                                            id != current.load(Ordering::Relaxed)
-                                                || revision != latest_images.load(Ordering::Relaxed)
-                                        },
-                                    ) {
+                                let image = if *kind != ImageKind::Icon {
+                                    match load_thumbnail(path, *kind, || {
+                                        id != current.load(Ordering::Relaxed)
+                                            || revision != latest_images.load(Ordering::Relaxed)
+                                    }) {
                                         Ok(image) => Some(image),
                                         Err(error) => {
                                             if id == current.load(Ordering::Relaxed)
@@ -1395,21 +1412,22 @@ impl Service {
                                         }
                                     }
                                 } else {
-                                    load_icon(&path)
+                                    load_icon(path)
                                 };
                                 if let Some(image) = image {
                                     let image = Arc::new(image);
-                                    decoded_images.insert(path.clone(), image.clone());
-                                    images.insert(path, image);
+                                    decoded_images.insert(key.clone(), image.clone());
+                                    images.insert(key, image);
                                     let _ = sender.send(Update::Shell(Reply::Images(
                                         id,
                                         requested.clone(),
                                         images.clone(),
+                                        false,
                                     )));
                                 }
                             }
-                            let _ =
-                                sender.send(Update::Shell(Reply::Images(id, requested, images)));
+                            let _ = sender
+                                .send(Update::Shell(Reply::Images(id, requested, images, true)));
                         }
                         Job::Clear(id) if id == current.load(Ordering::Relaxed) => {
                             decoded_images.clear();
@@ -1529,11 +1547,12 @@ impl Service {
     }
     pub fn images(&self, model: &mut Model) {
         let paths = model.visible_images();
-        let requested: Vec<_> = paths.iter().map(|(path, _)| path.clone()).collect();
-        if requested == model.requested {
+        if paths == model.requested {
             return;
         }
-        model.requested = requested;
+        model.images.retain(|key, _| paths.contains(key));
+        model.images_pending = !paths.is_empty();
+        model.requested = paths.clone();
         let revision = self.image_request.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self
             .jobs
@@ -1542,16 +1561,21 @@ impl Service {
 }
 fn load_thumbnail(
     path: &str,
-    fit: bool,
+    kind: ImageKind,
     cancelled: impl FnMut() -> bool,
 ) -> Result<tiny_skia::Pixmap, String> {
-    if let Some(image) = crate::thumbnail::cached(path, fit) {
+    let mode = match kind {
+        ImageKind::Clipboard => "fit",
+        ImageKind::ClipboardPreview => "preview",
+        _ => "",
+    };
+    if let Some(image) = crate::thumbnail::cached(path, mode) {
         return Ok(image);
     }
     let mut command = Command::new("desktopctl");
     command.args(["bar", "thumbnail", path]);
-    if fit {
-        command.arg("fit");
+    if !mode.is_empty() {
+        command.arg(mode);
     }
     let output = crate::process::output(
         &mut command,
