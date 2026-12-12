@@ -143,6 +143,9 @@ impl Text {
         }
         &self.cache[&key]
     }
+    pub fn advance(&mut self, c: char, px: f32) -> f32 {
+        self.glyph(c, px).advance
+    }
     pub fn width(&mut self, text: &str, px: f32) -> f32 {
         text.chars().map(|c| self.glyph(c, px).advance).sum()
     }

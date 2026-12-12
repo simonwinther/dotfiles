@@ -118,12 +118,13 @@ class IconLookup:
         return self.resolved[name]
 
 
-def thumbnail(source, cache, fit=False):
+def thumbnail(source, cache, fit=False, *, preview=False):
     import hashlib
     import tempfile
     source = Path(source).resolve(strict=True)
     stat = source.stat()
-    identity = f"{source}:{stat.st_mtime_ns}:{stat.st_size}" + (":fit" if fit else "")
+    suffix = ":preview" if preview else ":fit" if fit else ""
+    identity = f"{source}:{stat.st_mtime_ns}:{stat.st_size}{suffix}"
     key = hashlib.sha256(identity.encode()).hexdigest()
     directory = cache / "desktop/bar-thumbnails"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -132,12 +133,16 @@ def thumbnail(source, cache, fit=False):
     if not target.exists():
         with tempfile.TemporaryDirectory(prefix=".thumbnail-", dir=directory) as temporary:
             output = Path(temporary) / "image.png"
+            # A focused preview fits within the bar's one-megapixel PNG limit.
+            # Keep its natural aspect ratio so tall images can use the full pane.
+            geometry = "1440x720>" if preview else "320x180" if fit else "320x180^"
+            output_args = (["-strip", "PNG32:" + str(output)] if preview else
+                           ["-background", "none", "-gravity", "center", "-extent", "320x180", str(output)])
             subprocess.run([
                 "magick", "-limit", "memory", "64MiB", "-limit", "map", "128MiB",
-                "-define", "jpeg:size=640x360",
-                str(source) + "[0]", "-auto-orient", "-thumbnail", "320x180" if fit else "320x180^",
-                "-background", "none", "-gravity", "center", "-extent", "320x180", str(output),
-            ], check=True, capture_output=True, timeout=15)
+                "-define", "jpeg:size=2880x1440" if preview else "jpeg:size=640x360",
+                str(source) + "[0]", "-auto-orient", "-thumbnail", geometry, *output_args,
+            ], check=True, capture_output=True, timeout=7 if preview else 15)
             output.chmod(0o600)
             os.replace(output, target)
     target.touch()
@@ -193,8 +198,8 @@ def handle(args, *, preferences, config, data, cache, theme_directories, theme_p
     """Return whether this is an internal catalog command, shared by both CLIs."""
     if args[:1] == ["cover"] and len(args) == 2:
         print(cover(args[1], cache))
-    elif args[:1] == ["thumbnail"] and (len(args) == 2 or len(args) == 3 and args[2] == "fit"):
-        print(thumbnail(args[1], cache, fit=len(args) == 3))
+    elif args[:1] == ["thumbnail"] and (len(args) == 2 or len(args) == 3 and args[2] in ("fit", "preview")):
+        print(thumbnail(args[1], cache, fit=args[2:] == ["fit"], preview=args[2:] == ["preview"]))
     elif args[:1] == ["launch"] and len(args) == 2:
         path = Path(args[1]).resolve(strict=True)
         if path.suffix != ".desktop":

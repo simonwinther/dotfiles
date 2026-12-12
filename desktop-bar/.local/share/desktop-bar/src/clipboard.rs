@@ -1,7 +1,9 @@
-use crate::{draw, layout::Rect, shell::Entry, text::Text, theme::Theme};
+mod view;
+use crate::shell::Entry;
 use clipboard_history::{Item, Payload};
 use smithay_client_toolkit::seat::keyboard::Keysym;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::time::Duration;
+pub use view::{Layout, draw, output_size};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Category {
@@ -15,6 +17,9 @@ pub struct State {
     pub category: Category,
     pub searching: bool,
     pub preview: bool,
+    pub size: (u32, u32),
+    pub first: usize,
+    pub scroll: usize,
     pub selected: Vec<String>,
     pub target: String,
 }
@@ -24,12 +29,31 @@ impl Default for State {
             category: Category::All,
             searching: false,
             preview: false,
+            size: (960, 540),
+            first: 0,
+            scroll: 0,
             selected: vec![],
             target: String::new(),
         }
     }
 }
 impl State {
+    pub fn layout(&self) -> Layout {
+        Layout::new(self.size, self.preview)
+    }
+    pub fn reveal(&mut self, position: usize, total: usize) {
+        let rows = self.layout().rows;
+        self.first = self
+            .first
+            .min(position)
+            .min(total.saturating_sub(rows))
+            .max((position + 1).saturating_sub(rows));
+    }
+    pub fn toggle_preview(&mut self) {
+        self.preview = !self.preview;
+        self.searching = false;
+        self.scroll = 0;
+    }
     pub fn cycle(&mut self, backwards: bool) {
         self.category = match (self.category, backwards) {
             (Category::All, false) | (Category::Text, true) => Category::Images,
@@ -149,7 +173,7 @@ pub fn key(model: &mut crate::shell::Model, symbol: Keysym, ctrl: bool, shift: b
         .and_then(|&index| model.entries.get(index));
     let item = focused.and_then(|entry| entry.clipboard.clone());
     match symbol {
-        Keysym::Escape if model.clipboard.preview => model.clipboard.preview = false,
+        Keysym::Escape if model.clipboard.preview => model.clipboard.toggle_preview(),
         Keysym::Escape if model.clipboard.searching => model.clipboard.searching = false,
         Keysym::Escape => return Input::Close,
         Keysym::Return | Keysym::KP_Enter => {
@@ -174,32 +198,19 @@ pub fn key(model: &mut crate::shell::Model, symbol: Keysym, ctrl: bool, shift: b
             model.filter();
         }
         Keysym::Tab | Keysym::ISO_Left_Tab => return Input::Unhandled,
-        Keysym::Down => model.navigate(4),
-        Keysym::Up => model.navigate(-4),
-        Keysym::Right => model.navigate(1),
-        Keysym::Left => model.navigate(-1),
-        Keysym::j if ctrl || !model.clipboard.searching => {
-            model.clipboard.searching = false;
-            model.navigate(4);
-        }
-        Keysym::k if ctrl || !model.clipboard.searching => {
-            model.clipboard.searching = false;
-            model.navigate(-4);
-        }
-        Keysym::h if ctrl || !model.clipboard.searching => {
-            model.clipboard.searching = false;
-            model.navigate(-1);
-        }
-        Keysym::l if ctrl || !model.clipboard.searching => {
+        Keysym::Down | Keysym::Right => model.navigate(1),
+        Keysym::Up | Keysym::Left => model.navigate(-1),
+        Keysym::j | Keysym::l if ctrl || !model.clipboard.searching => {
             model.clipboard.searching = false;
             model.navigate(1);
         }
+        Keysym::k | Keysym::h if ctrl || !model.clipboard.searching => {
+            model.clipboard.searching = false;
+            model.navigate(-1);
+        }
         Keysym::d | Keysym::D if ctrl => model.navigate(model.half_page()),
         Keysym::u | Keysym::U if ctrl => model.navigate(-model.half_page()),
-        Keysym::space if ctrl => {
-            model.clipboard.preview = !model.clipboard.preview;
-            model.clipboard.searching = false;
-        }
+        Keysym::space if ctrl => model.clipboard.toggle_preview(),
         Keysym::space if !model.clipboard.searching => {
             if let Some(item) = item {
                 model.clipboard.toggle(&item.identifier);
@@ -222,9 +233,7 @@ pub fn key(model: &mut crate::shell::Model, symbol: Keysym, ctrl: bool, shift: b
                 return Input::Action(Action::Pin(item));
             }
         }
-        Keysym::p if !model.clipboard.searching => {
-            model.clipboard.preview = !model.clipboard.preview;
-        }
+        Keysym::p if !model.clipboard.searching => model.clipboard.toggle_preview(),
         Keysym::Delete if !model.clipboard.searching => {
             if let Some(item) = item {
                 return Input::Action(Action::Remove(item));
@@ -304,227 +313,6 @@ pub fn execute(action: Action) -> Result<Option<Vec<Entry>>, String> {
     run().map_err(|error| error.to_string())
 }
 
-pub fn hit(x: f32, y: f32, selected: usize) -> Option<usize> {
-    if !(20.0..740.0).contains(&x) || !(88.0..400.0).contains(&y) {
-        return None;
-    }
-    Some(
-        (selected / 4).saturating_sub(1) * 4
-            + ((y - 88.0) / 156.0) as usize * 4
-            + ((x - 20.0) / 180.0) as usize,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn draw(
-    state: &State,
-    entries: &[Entry],
-    filtered: &[usize],
-    selected: usize,
-    images: &HashMap<String, Arc<tiny_skia::Pixmap>>,
-    p: &mut tiny_skia::Pixmap,
-    text: &mut Text,
-    theme: &Theme,
-    scale: f32,
-    opacity: f32,
-) {
-    let fg = theme.text().alpha(opacity);
-    let dim = theme.dim().alpha(opacity);
-    let mut line = |p: &mut tiny_skia::Pixmap, value: &str, rect: Rect, size, color| {
-        let clip = Rect::new(rect.x, rect.y - size - 3.0, rect.w, size + 7.0).scale(scale);
-        text.draw_clipped(
-            p,
-            value,
-            rect.x * scale,
-            rect.y * scale,
-            size * scale,
-            color,
-            clip,
-        );
-    };
-    for (index, (category, label)) in [
-        (Category::All, "All"),
-        (Category::Images, "Images"),
-        (Category::Text, "Text"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let x = 24.0 + index as f32 * 86.0;
-        if state.category == *category {
-            draw::rounded(
-                p,
-                Rect::new(x - 5.0, 50.0, 78.0, 26.0).scale(scale),
-                8.0 * scale,
-                theme.accent().alpha(0.17),
-            );
-        }
-        line(
-            p,
-            label,
-            Rect::new(x + 4.0, 67.0, 70.0, 20.0),
-            11.0,
-            if state.category == *category { fg } else { dim },
-        );
-    }
-    let focused = filtered.get(selected).and_then(|&index| entries.get(index));
-    if state.preview {
-        if let Some(entry) = focused {
-            let rect = Rect::new(24.0, 88.0, 712.0, 310.0);
-            draw::rounded(p, rect.scale(scale), 12.0 * scale, fg.alpha(0.045));
-            if let Some(image) = images.get(&entry.image) {
-                image_at(p, image, rect.inset(10.0), scale, opacity);
-            } else if let Some(item) = &entry.clipboard {
-                let mut row = 0;
-                for source in item.preview.lines() {
-                    let chars: Vec<_> = source.chars().take(20000).collect();
-                    for chunk in chars.chunks(88) {
-                        if row >= 14 {
-                            break;
-                        }
-                        let value: String = chunk.iter().collect();
-                        line(
-                            p,
-                            &value,
-                            Rect::new(38.0, 110.0 + row as f32 * 20.0, 684.0, 20.0),
-                            12.0,
-                            fg,
-                        );
-                        row += 1;
-                    }
-                    if row >= 14 {
-                        break;
-                    }
-                }
-            }
-        }
-    } else {
-        let start = (selected / 4).saturating_sub(1) * 4;
-        for (position, &index) in filtered.iter().enumerate().skip(start).take(8) {
-            let entry = &entries[index];
-            let rect = Rect::new(
-                20.0 + ((position - start) % 4) as f32 * 180.0,
-                88.0 + ((position - start) / 4) as f32 * 156.0,
-                172.0,
-                148.0,
-            );
-            draw::rounded(
-                p,
-                rect.scale(scale),
-                11.0 * scale,
-                fg.alpha(if position == selected { 0.11 } else { 0.045 }),
-            );
-            if position == selected {
-                draw::outline(
-                    p,
-                    rect.scale(scale),
-                    11.0 * scale,
-                    1.3 * scale,
-                    theme.accent(),
-                );
-            }
-            if let Some(image) = images.get(&entry.image) {
-                image_at(
-                    p,
-                    image,
-                    Rect::new(rect.x + 6.0, rect.y + 6.0, 160.0, 96.0),
-                    scale,
-                    opacity,
-                );
-            } else {
-                let value = entry
-                    .clipboard
-                    .as_ref()
-                    .map(|item| item.preview.as_str())
-                    .unwrap_or(&entry.name);
-                let chars: Vec<_> = value
-                    .chars()
-                    .take(110)
-                    .map(|c| if c.is_control() { ' ' } else { c })
-                    .collect();
-                for (row, chunk) in chars.chunks(22).take(4).enumerate() {
-                    line(
-                        p,
-                        &chunk.iter().collect::<String>(),
-                        Rect::new(
-                            rect.x + 10.0,
-                            rect.y + 24.0 + row as f32 * 19.0,
-                            154.0,
-                            20.0,
-                        ),
-                        11.0,
-                        fg,
-                    );
-                }
-            }
-            line(
-                p,
-                &entry.detail.chars().take(24).collect::<String>(),
-                Rect::new(rect.x + 9.0, rect.y + 127.0, 154.0, 19.0),
-                9.0,
-                dim,
-            );
-            if let Some(order) = state.selected.iter().position(|id| id == &entry.id) {
-                draw::rounded(
-                    p,
-                    Rect::new(rect.x + 144.0, rect.y + 6.0, 22.0, 22.0).scale(scale),
-                    8.0 * scale,
-                    theme.accent(),
-                );
-                line(
-                    p,
-                    &(order + 1).to_string(),
-                    Rect::new(rect.x + 150.0, rect.y + 22.0, 18.0, 20.0),
-                    11.0,
-                    theme.text(),
-                );
-            } else if entry.clipboard.as_ref().is_some_and(Item::pinned) {
-                line(
-                    p,
-                    "󰐃",
-                    Rect::new(rect.x + 148.0, rect.y + 24.0, 18.0, 20.0),
-                    13.0,
-                    theme.accent(),
-                );
-            }
-        }
-    }
-    if !state.selected.is_empty() {
-        line(
-            p,
-            &format!("{} selected", state.selected.len()),
-            Rect::new(24.0, 429.0, 450.0, 20.0),
-            10.0,
-            dim,
-        );
-    }
-}
-
-fn image_at(
-    p: &mut tiny_skia::Pixmap,
-    image: &tiny_skia::Pixmap,
-    rect: Rect,
-    scale: f32,
-    opacity: f32,
-) {
-    let ratio = (rect.w / image.width() as f32).min(rect.h / image.height() as f32) * scale;
-    let transform = tiny_skia::Transform::from_scale(ratio, ratio).post_translate(
-        (rect.x * scale + (rect.w * scale - image.width() as f32 * ratio) / 2.0).round(),
-        (rect.y * scale + (rect.h * scale - image.height() as f32 * ratio) / 2.0).round(),
-    );
-    p.draw_pixmap(
-        0,
-        0,
-        image.as_ref(),
-        &tiny_skia::PixmapPaint {
-            opacity,
-            ..Default::default()
-        },
-        transform,
-        None,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,9 +341,10 @@ mod tests {
     }
 
     #[test]
-    fn grid_navigation_preserves_ordered_selection_and_original_paste_target() {
+    fn list_navigation_preserves_ordered_selection_and_original_paste_target() {
         let mut model = model();
         key(&mut model, Keysym::Escape, false, false);
+        model.navigate(3);
         key(&mut model, Keysym::Down, false, false);
         key(&mut model, Keysym::space, false, false);
         key(&mut model, Keysym::Left, false, false);
@@ -585,11 +374,11 @@ mod tests {
     }
 
     #[test]
-    fn control_navigation_leaves_search_and_moves_by_rows_and_columns() {
+    fn control_navigation_leaves_search_and_moves_one_entry() {
         let mut model = model();
         model.selected = 5;
         for (symbol, selected) in [
-            (Keysym::j, 9),
+            (Keysym::j, 6),
             (Keysym::k, 5),
             (Keysym::h, 4),
             (Keysym::l, 5),
@@ -605,6 +394,35 @@ mod tests {
             assert!(!model.clipboard.searching);
         }
         assert_eq!(model.clipboard.target, "0x123");
+    }
+
+    #[test]
+    fn image_requests_follow_the_viewport_and_the_focused_item() {
+        use crate::shell::ImageKind;
+        let mut model = model();
+        for entry in &mut model.entries {
+            entry.image = entry.id.clone();
+        }
+        let rows = model.clipboard.layout().rows;
+        model.navigate(8);
+        let requests = model.visible_images();
+        assert_eq!(requests.len(), rows + 1);
+        assert_eq!(requests[0], ("8".into(), ImageKind::ClipboardPreview));
+        assert_eq!(requests[rows], ("8".into(), ImageKind::Clipboard));
+        model.clipboard.toggle_preview();
+        assert_eq!(
+            model.visible_images(),
+            [("8".into(), ImageKind::ClipboardPreview)]
+        );
+        model.navigate(1);
+        assert_eq!(
+            model.visible_images(),
+            [("9".into(), ImageKind::ClipboardPreview)]
+        );
+        model.clipboard.category = Category::Text;
+        model.filter();
+        assert!(model.visible_images().is_empty());
+        assert_eq!(model.clipboard.first, 0);
     }
 
     #[test]
@@ -645,7 +463,15 @@ mod tests {
             key(&mut model, Keysym::Escape, false, false),
             Input::Close
         ));
-        assert_eq!(hit(25.0, 95.0, 8), Some(4));
-        assert_eq!(hit(25.0, 251.0, 8), Some(8));
+        model.navigate(8);
+        let layout = model.clipboard.layout();
+        assert_eq!(model.clipboard.first, 9 - layout.rows);
+        assert_eq!(model.hit(25.0, 100.0, 960.0), Some(model.clipboard.first));
+        assert_eq!(model.hit(660.0, 100.0, 960.0), None);
+        let first = model.clipboard.first;
+        model.navigate(-2);
+        assert_eq!(model.clipboard.first, first);
+        model.clipboard.toggle_preview();
+        assert_eq!(model.hit(25.0, 100.0, 960.0), None);
     }
 }
