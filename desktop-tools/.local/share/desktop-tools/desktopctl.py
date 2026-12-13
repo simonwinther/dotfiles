@@ -599,6 +599,27 @@ def _cached_theme(generation, key):
         return False
 
 
+def mix_colors(base, overlay, amount):
+    channels = (round(int(base[i:i + 2], 16) * (1 - amount) + int(overlay[i:i + 2], 16) * amount)
+                for i in (1, 3, 5))
+    return "#" + "".join(f"{channel:02x}" for channel in channels)
+
+
+def lazygit_theme(c, terminal_theme):
+    # Lazygit refuses to start when a listed config file is missing, so a
+    # terminal with its own palette still gets this file, just without colors.
+    if not terminal_theme:
+        return "# The terminal keeps its own palette, so config.yml's ANSI colors apply.\n"
+    # ANSI black and bright black sit almost on some backgrounds, which made
+    # inactive panel titles unreadable. Blend from the palette instead.
+    return (
+        "gui:\n  theme:\n"
+        f"    activeBorderColor: ['{c['accent']}', bold]\n"
+        f"    inactiveBorderColor: ['{mix_colors(c['background'], c['foreground'], 0.55)}']\n"
+        f"    selectedLineBgColor: ['{mix_colors(c['background'], c['accent'], 0.25)}']\n"
+    )
+
+
 def _publish_theme_link(path, target):
     if path.is_symlink() and path.readlink() == target:
         return
@@ -654,6 +675,7 @@ def _render_theme(target, inputs, c):
             content = re.sub(r"(?m)^font=.*$", lambda _: "font=" + family + " 11", content)
         atomic_write(target / filename, content)
     prepare_terminal_theme(target, c, inputs["terminalTheme"], family)
+    atomic_write(target / "lazygit.yml", lazygit_theme(c, inputs["terminalTheme"]))
     atomic_write(target / "colors.toml", inputs["colors"])
     fallback = "\n".join(f'theme[{key}]="{value}"' for key, value in {
         "main_bg": c["background"], "main_fg": c["foreground"], "title": c["foreground"],

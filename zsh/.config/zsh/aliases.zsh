@@ -35,3 +35,5 @@ alias ..='cd ..'
 alias ....='cd ../..'
 alias ......='cd ../../..'
 
+# Netcup Server 
+alias ncup='ssh netcup-vps'

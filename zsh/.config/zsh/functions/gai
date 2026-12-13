@@ -56,21 +56,66 @@ IMPORTANT: The commit type MUST be \"${commit_type}\". Use exactly: ${commit_typ
   fi
 
   # --- talk to the Copilot chat API directly ---------------------------------
-  # Reuses the OAuth token written by Copilot.nvim. No CLI fallback: if the
-  # token is missing, fail with a re-authentication hint instead.
+  # Current Copilot language servers encrypt their OAuth token in auth.db, so
+  # gai keeps its own token from a one-time GitHub device login. A legacy
+  # apps.json token is still used when present.
 
   copilot_token_cache="${TMPDIR:-/tmp}/gai-copilot-token-${UID}.json"
+  gai_oauth_file="${XDG_CONFIG_HOME:-$HOME/.config}/gai/copilot-oauth-token"
+  copilot_client_id="Iv1.b507a08c87ecfe98"
+
+  # Runs the GitHub device flow and stores the OAuth token; non-zero on failure.
+  _gai_login() {
+    device="$(curl -sS --max-time 10 -H "Accept: application/json" \
+      -d "client_id=$copilot_client_id&scope=read:user" \
+      https://github.com/login/device/code 2>/dev/null || true)"
+    device_code="$(printf '%s' "$device" | jq -r '.device_code // empty' 2>/dev/null || true)"
+    [ -n "$device_code" ] || { echo "Could not start GitHub device login." >&2; return 1; }
+    interval="$(printf '%s' "$device" | jq -r '.interval // 5')"
+    expires_in="$(printf '%s' "$device" | jq -r '.expires_in // 900')"
+
+    echo "Copilot login for gai: open $(printf '%s' "$device" | jq -r '.verification_uri')" >&2
+    echo "and enter code $(printf '%s' "$device" | jq -r '.user_code')" >&2
+
+    deadline="$(( ${EPOCHSECONDS:-$(date +%s)} + expires_in ))"
+    while [ "${EPOCHSECONDS:-$(date +%s)}" -lt "$deadline" ]; do
+      sleep "$interval"
+      poll="$(curl -sS --max-time 10 -H "Accept: application/json" \
+        -d "client_id=$copilot_client_id&device_code=$device_code&grant_type=urn:ietf:params:oauth:grant-type:device_code" \
+        https://github.com/login/oauth/access_token 2>/dev/null || true)"
+      access_token="$(printf '%s' "$poll" | jq -r '.access_token // empty' 2>/dev/null || true)"
+      if [ -n "$access_token" ]; then
+        mkdir -p "${gai_oauth_file:h}"
+        ( umask 077; printf '%s\n' "$access_token" >"$gai_oauth_file" )
+        echo "Copilot login saved for gai." >&2
+        return 0
+      fi
+      case "$(printf '%s' "$poll" | jq -r '.error // empty' 2>/dev/null)" in
+        authorization_pending) ;;
+        slow_down) interval=$((interval + 5)) ;;
+        *) echo "GitHub device login failed." >&2; return 1 ;;
+      esac
+    done
+    echo "GitHub device login expired." >&2
+    return 1
+  }
+
+  _gai_oauth_token() {
+    apps="$HOME/.config/github-copilot/apps.json"
+    if [ -s "$gai_oauth_file" ]; then
+      cat "$gai_oauth_file"
+    elif [ -f "$apps" ]; then
+      jq -r '[..|.oauth_token? // empty] | .[0] // empty' "$apps" 2>/dev/null || true
+    fi
+  }
 
   # Exchanges the Copilot OAuth token for a bearer token, updates the cache
   # atomically, and echoes "<bearer_token>\t<api_endpoint>"; non-zero on failure.
   _gai_refresh_token() {
-    apps="$HOME/.config/github-copilot/apps.json"
-    oauth=""
-    [ -f "$apps" ] && oauth="$(jq -r '[..|.oauth_token? // empty] | .[0] // empty' "$apps" 2>/dev/null || true)"
+    oauth="$(_gai_oauth_token)"
     if [ -z "$oauth" ]; then
-      echo "No Copilot OAuth token found in $apps." >&2
-      echo "Authenticate in Neovim (:Copilot auth) and rerun gai." >&2
-      return 1
+      _gai_login </dev/tty || return 1
+      oauth="$(_gai_oauth_token)"
     fi
 
     resp="$(curl -sS --connect-timeout 4 --max-time 10 \
@@ -80,6 +125,7 @@ IMPORTANT: The commit type MUST be \"${commit_type}\". Use exactly: ${commit_typ
     api="$(printf '%s' "$resp" | jq -r '.endpoints.api // empty' 2>/dev/null || true)"
     if [ -z "$tok" ] || [ -z "$api" ]; then
       echo "Copilot token exchange failed (network issue or revoked OAuth token)." >&2
+      echo "To log in again, remove $gai_oauth_file and rerun gai." >&2
       return 1
     fi
 

@@ -12,7 +12,8 @@ gui:
   showRandomTip: false
   nerdFontsVersion: "3"
   theme:
-    # ANSI colors follow the terminal palette; Snacks adds Neovim's colors.
+    # ANSI fallback. The desktop theme's lazygit.yml overrides these in zsh,
+    # and Snacks adds Neovim's colors on top.
     activeBorderColor: [blue, bold]
     searchingActiveBorderColor: [magenta, bold]
     inactiveBorderColor: [black]

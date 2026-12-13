@@ -5,6 +5,13 @@
 path=( $HOME/.opencode/bin(N/) $HOME/sdk/flutter/bin(N/) $path )
 export CHROME_EXECUTABLE=chromium
 
+# The desktop theme generates Lazygit colors. Lazygit refuses to start when a
+# listed config file is missing, so add the theme only once it exists.
+() {
+  local theme=${XDG_STATE_HOME:-$HOME/.local/state}/desktop/theme/lazygit.yml
+  [[ -f $theme ]] && export LG_CONFIG_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/lazygit/config.yml,$theme
+}
+
 # ──────────────────────────── GHCUP ────────────────────────────
 [ -f "$HOME/.ghcup/env" ] && . "$HOME/.ghcup/env"
 
