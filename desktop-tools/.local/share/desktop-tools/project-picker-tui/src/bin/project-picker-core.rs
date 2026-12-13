@@ -38,46 +38,9 @@ fn picker_binary() -> io::Result<PathBuf> {
     ))
 }
 
-/// Shows a project in the most recent ChatGPT app window when the browser
-/// extension is listening, otherwise starts a new app window directly.
+/// Opens each selection in a fresh app window, preserving existing pages.
 fn open_project(url: &str) -> io::Result<()> {
-    if native::request_open(url) {
-        focus_project_window();
-        return Ok(());
-    }
     launch_webapp(url)
-}
-
-/// Raises the most recently used ChatGPT app window in Hyprland.
-fn focus_project_window() {
-    let Ok(output) = Command::new("hyprctl").args(["-j", "clients"]).output() else {
-        return;
-    };
-    let Ok(clients) = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout) else {
-        return;
-    };
-    let Some(address) = clients
-        .iter()
-        .filter(|client| {
-            client["class"]
-                .as_str()
-                .is_some_and(|class| class.starts_with("chrome-chatgpt.com"))
-        })
-        .min_by_key(|client| client["focusHistoryID"].as_i64().unwrap_or(i64::MAX))
-        .and_then(|client| client["address"].as_str())
-    else {
-        return;
-    };
-    let selector = serde_json::json!(format!("address:{address}"));
-    let _ = Command::new("hyprctl")
-        .args([
-            "eval",
-            &format!("hl.dispatch(hl.dsp.focus({{ window = {selector} }}))"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// The configured browser, as desktopctl reads it from its settings.
@@ -233,7 +196,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!(
-                "Browse projects from a local, browser-maintained snapshot.\n\nUsage: project-picker [--choose | --list | --catalog | --open URL]\n  --choose   Run the picker inside the current terminal\n  --list     Print cached projects without opening a window\n  --catalog  Print projects and sync status as JSON for the notch bar\n  --open     Show a ChatGPT page in the open app window, or start one\n\nWith the notch bar style, project-picker opens its Projects page."
+                "Browse projects from a local, browser-maintained snapshot.\n\nUsage: project-picker [--choose | --list | --catalog | --open URL]\n  --choose   Run the picker inside the current terminal\n  --list     Print cached projects without opening a window\n  --catalog  Print projects and sync status as JSON for the notch bar\n  --open     Open a ChatGPT page in a new app window\n\nWith the notch bar style, project-picker opens its Projects page."
             );
             Ok(())
         }
