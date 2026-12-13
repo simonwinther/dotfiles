@@ -1,4 +1,6 @@
 //! Disposable Ratatui picker. Scanning and fuzzy matching never run on the UI thread.
+mod confirm;
+mod help;
 mod input;
 mod leader;
 mod pdf;
@@ -47,6 +49,8 @@ pub(super) enum SelectionAction {
     Path,
     Drag,
     Open,
+    OpenDirectory,
+    Trash,
     OpenPdf(Option<u32>),
 }
 
@@ -318,6 +322,7 @@ struct Picker {
     palette: Palette,
     mode: Mode,
     reveal: leader::Reveal,
+    help: help::Help,
 }
 
 #[derive(Clone, Copy)]
@@ -385,6 +390,7 @@ impl Picker {
                 Mode::Insert
             },
             reveal: leader::Reveal::default(),
+            help: help::Help::default(),
         }
     }
 
@@ -614,6 +620,12 @@ impl Picker {
             return Ok(Some(PickerExit::Closed));
         }
         let view = self.filename_view();
+        if self.help.key(
+            key,
+            view.is_some() && self.mode == Mode::Normal && self.jump.is_none(),
+        ) {
+            return Ok(None);
+        }
         if let Some(view) = view
             && self.mode == Mode::Leader
         {
@@ -694,6 +706,7 @@ impl Picker {
                     {
                         self.selected = self.offset + index;
                         self.jump = None;
+                        self.mode = Mode::Normal;
                     } else if !jump
                         .labels
                         .iter()
@@ -808,6 +821,9 @@ impl Picker {
             Paragraph::new(title).style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
             heading,
         );
+        if view.is_some() && self.mode == Mode::Normal {
+            help::badge(frame, heading, p);
+        }
         let snapshot = self.matcher.snapshot();
         let count = snapshot.matched_item_count() as usize;
         let unit = if self.options.pdf { "PDFs" } else { "files" };
@@ -816,7 +832,7 @@ impl Picker {
             cursor: self.cursor,
             mode: view.map(|_| self.mode),
             count: format!("{count} / {} {unit}", snapshot.item_count()),
-            focused: self.jump.is_none() && self.menu.is_none(),
+            focused: !self.help.open && self.jump.is_none() && self.menu.is_none(),
         }
         .draw(frame, search, p);
         let rows = files.height.max(1) as usize;
@@ -1001,6 +1017,9 @@ impl Picker {
                 &mut state,
             );
         }
+        if let Some(view) = view {
+            self.help.draw(frame, view, p);
+        }
     }
 }
 
@@ -1062,7 +1081,8 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
             } else {
                 true
             };
-            if !running
+            if !picker.help.open
+                && !running
                 && picker.selection_ready()
                 && let Some(choice) = picker.pending.take()
             {
@@ -1076,6 +1096,12 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                         picker.marked.retain(|path| path.is_file());
                         picker.refresh()?;
                         picker.error = Some(format!("{error}; refreshing files…"));
+                        redraw = true;
+                        continue;
+                    }
+                    if selection.action == SelectionAction::Trash
+                        && !confirm::run(terminal, &selection.paths, picker.palette)?
+                    {
                         redraw = true;
                         continue;
                     }
@@ -1104,7 +1130,8 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                     None => {}
                 },
                 Event::Paste(text)
-                    if picker.jump.is_none()
+                    if !picker.help.open
+                        && picker.jump.is_none()
                         && picker.menu.is_none()
                         && (picker.filename_view().is_none() || picker.mode == Mode::Insert) =>
                 {
@@ -1243,6 +1270,52 @@ mod tests {
             assert_eq!(picker.cursor, 1);
             assert!(picker.mode == Mode::Insert);
         }
+    }
+
+    #[test]
+    fn help_preserves_insert_queries_and_blocks_actions_until_dismissed() {
+        let mut picker = fixture(&["/tmp/a?.pdf".into()]);
+        picker.options.pdf = true;
+        let press = |picker: &mut Picker, code| {
+            picker.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap()
+        };
+        press(&mut picker, KeyCode::Char('?'));
+        assert_eq!(picker.query, "?");
+        assert!(!picker.help.open);
+        press(&mut picker, KeyCode::Esc);
+        press(&mut picker, KeyCode::Char('?'));
+        assert!(picker.help.open);
+        press(&mut picker, KeyCode::Enter);
+        assert!(picker.pending.is_none());
+        assert_eq!(picker.query, "?");
+        press(&mut picker, KeyCode::Esc);
+        assert!(!picker.help.open);
+        assert!(picker.mode == Mode::Normal);
+    }
+
+    #[test]
+    fn completed_jump_from_insert_mode_accepts_a_leader_action_immediately() {
+        let mut picker = fixture(&["/tmp/a.pdf".into(), "/tmp/b.pdf".into()]);
+        picker.pdf_parent = Some(Box::new(fixture(&[])));
+        picker.rows = 2;
+        picker
+            .key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT))
+            .unwrap();
+        picker
+            .key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT))
+            .unwrap();
+        assert_eq!(picker.selected, 1);
+        assert!(picker.mode == Mode::Normal);
+        assert!(picker.query.is_empty());
+        for code in [' ', 'd'] {
+            picker
+                .key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert!(matches!(
+            picker.pending,
+            Some(Choice::Action(SelectionAction::OpenDirectory))
+        ));
     }
 
     #[test]

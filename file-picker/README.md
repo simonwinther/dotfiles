@@ -15,10 +15,22 @@ scan refreshes the list, with the newest files first.
   with **Tab** and press **Enter** to copy them together. In normal mode,
   **Space g** opens a drag card for the selection and **Space o** opens it.
 
+**Space x** asks for confirmation before moving the selected files to Trash.
+The dialog lists the selection; **y** confirms, while **Enter**, **n**, or **Esc**
+cancels. In content results, this deletes the entire PDF, not just its page.
+
+**Space d** opens the containing directory in your default file manager from
+any view. For marked files, each containing directory opens once.
+
 Press **Esc** to finish typing, **j/k** to preview the next or previous result,
 and **Enter** to open the page in Zathura. **gg/G** jump to the first or last
 result. **i** or **/** resumes editing. Spaces in insert mode are ordinary
 query characters.
+
+In normal mode, **?** opens a scrollable keyboard reference for the current
+view. **Esc** or **?** closes help. In insert mode, `?` stays part of the query.
+**Alt+S** shows jump labels: type a label to select that row and return to normal
+mode, ready for a Space action.
 
 In normal mode, **Space** shows the current view's actions in the lower-right
 corner. **Esc** dismisses the menu. From either content results or the
