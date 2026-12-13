@@ -14,6 +14,9 @@ scan refreshes the list, with the newest files first.
   stay inside that folder. **Space p** jumps straight to the selected PDF's
   folder. Both also work from content results and keep the search phrase.
   **Esc** in normal mode leaves the folder and restores the previous list.
+- To search any folder, not just ones with PDFs, press **Space a** then
+  **Space f**. The list includes every folder that holds files, for example
+  `dev/hyprspace`, and filename search starts inside it right away.
 - **Space c** copies the selected PDF as a file you can paste, including from
   a content result. **Space y** copies its path as text.
 - **Space a** opens **Browse all files** in the same window. Type to filter by

@@ -443,8 +443,8 @@ impl Picker {
             ..self.options.clone()
         };
         let scan = Scan::start(&options)?;
+        // PDFs open in normal mode for Space actions; file search starts typing.
         let mut scoped = Self::new(&options);
-        scoped.mode = Mode::Normal;
         scoped.follow(scan);
         self.scan = None;
         let parent = std::mem::replace(self, scoped);
@@ -1384,6 +1384,7 @@ mod tests {
         picker.enter_selected_folder().unwrap();
         assert_eq!(picker.options.root, Path::new("/n/docs"));
         assert!(picker.browsing_all_files());
+        assert!(picker.mode == Mode::Insert);
         assert!(matches!(
             picker.filename_view(),
             Some(leader::View::AllFiles)
