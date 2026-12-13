@@ -8,6 +8,12 @@ scan refreshes the list, with the newest files first.
   **Ctrl+K** moves up, including while typing a filter. **Enter** opens the selected PDF.
 - **Space s** searches inside PDFs. Type a phrase such as
   `non-maximum supression` to see each matching page, filename and passage.
+- **Space f** narrows everything to one folder, such as a course's lecture
+  directory. Type to filter the folders that contain PDFs, then press **Enter**.
+  The PDF list, **Space s** content search and **Space a** file browsing then
+  stay inside that folder. **Space p** jumps straight to the selected PDF's
+  folder. Both also work from content results and keep the search phrase.
+  **Esc** in normal mode leaves the folder and restores the previous list.
 - **Space c** copies the selected PDF as a file you can paste, including from
   a content result. **Space y** copies its path as text.
 - **Space a** opens **Browse all files** in the same window. Type to filter by
@@ -66,6 +72,9 @@ drop. Its palette and the picker palette follow the desktop appearance.
 NixOS builds the picker, SQLite support, and drag helper declaratively. Home
 Manager installs the configuration and starts the shared terminal preparation
 service. Rebuild the host configuration after editing the source.
+
+To start inside a folder from a shell, run
+`file-picker --pdf --root ~/path/to/lectures` (or `--root .`).
 
 On other distributions, Stow owns the file-picker and Hyprland configuration.
 The portable build launcher uses the shared Rust build helper and keeps its

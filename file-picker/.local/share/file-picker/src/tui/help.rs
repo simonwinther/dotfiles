@@ -90,10 +90,19 @@ fn lines(view: leader::View) -> Vec<Line<'static>> {
         "Home / End        First / last result",
         "Space             Show available actions; Esc cancels",
     ];
-    rows.push(if pdf {
-        "Esc / q           Close the picker"
+    rows.push(if contents {
+        "Enter             Open the selected PDF page"
+    } else if pdf {
+        "Enter             Open the selected PDF"
     } else {
+        "Enter             Copy selected files"
+    });
+    rows.push(if contents {
         "Esc / q           Return to the PDF list"
+    } else if pdf {
+        "Esc / q           Leave a chosen folder, then close the picker"
+    } else {
+        "Esc / q           Leave a chosen folder, then return to the PDFs"
     });
     rows.extend(["", "Space actions"]);
     let mut lines: Vec<Line<'static>> = rows.into_iter().map(Line::raw).collect();

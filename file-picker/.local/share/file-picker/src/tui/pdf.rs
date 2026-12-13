@@ -7,9 +7,17 @@ pub(super) enum Exit {
     Back,
     Closed,
     Selected(Selection),
+    /// Search the same query again inside a folder.
+    Scope(ScopeTarget, String),
+}
+
+pub(super) enum ScopeTarget {
+    Choose,
+    Folder(PathBuf),
 }
 
 struct Search {
+    root: PathBuf,
     matcher: Nucleo<Passage>,
     highlighter: Matcher,
     query: String,
@@ -25,8 +33,9 @@ struct Search {
 }
 
 impl Search {
-    fn new(query: String) -> Self {
+    fn new(root: PathBuf, query: String) -> Self {
         let mut search = Self {
+            root,
             matcher: Nucleo::new(Config::DEFAULT, Arc::new(|| {}), Some(2), 1),
             highlighter: Matcher::new(Config::DEFAULT),
             cursor: query.len(),
@@ -83,12 +92,20 @@ impl Search {
         }
         if self.mode == Mode::Leader {
             self.mode = Mode::Normal;
-            if let Some(leader::Action::Select(action)) =
-                leader::action(leader::View::Contents, key.code)
-            {
-                return self.selected(Choice::Action(action));
-            }
-            return None;
+            return match leader::action(leader::View::Contents, key.code)? {
+                leader::Action::Select(action) => self.selected(Choice::Action(action)),
+                leader::Action::ChooseFolder => {
+                    Some(Exit::Scope(ScopeTarget::Choose, self.query.clone()))
+                }
+                leader::Action::SelectedFolder => {
+                    let Some(Exit::Selected(selection)) = self.selected(Choice::Default) else {
+                        return None;
+                    };
+                    let folder = selection.paths[0].parent()?.to_owned();
+                    Some(Exit::Scope(ScopeTarget::Folder(folder), self.query.clone()))
+                }
+                _ => None,
+            };
         }
         let key = self.mode.translate(key)?;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -143,7 +160,14 @@ impl Search {
             Constraint::Min(1),
         ])
         .areas(main);
-        frame.render_widget(Paragraph::new("Search PDF contents").style(accent), title);
+        let mut heading = vec![Span::styled("Search PDF contents", accent)];
+        if self.root != home() {
+            heading.push(Span::styled(
+                format!(" in {}", display_path(&self.root)),
+                Style::default().fg(palette.accent),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(heading)), title);
         if self.mode == Mode::Normal {
             help::badge(frame, title, palette);
         }
@@ -295,7 +319,7 @@ pub(super) fn pick(
     query: String,
     palette: Palette,
 ) -> Result<Exit> {
-    let mut search = Search::new(query);
+    let mut search = Search::new(options.root.clone(), query);
     let mut scan = PassageScan::start(options, search.matcher.injector())?;
     let mut indexing = true;
     let mut redraw = true;
@@ -353,7 +377,7 @@ mod tests {
 
     #[test]
     fn help_is_normal_mode_only_and_escape_returns_to_the_same_search() {
-        let mut search = Search::new(String::new());
+        let mut search = Search::new(home(), String::new());
         let press =
             |search: &mut Search, code| search.key(KeyEvent::new(code, KeyModifiers::NONE), false);
         press(&mut search, KeyCode::Char('?'));
@@ -371,7 +395,7 @@ mod tests {
 
     #[test]
     fn escape_leaves_editing_then_returns_to_pdf_files() {
-        let mut search = Search::new("paper".into());
+        let mut search = Search::new(home(), "paper".into());
         let press =
             |search: &mut Search, code| search.key(KeyEvent::new(code, KeyModifiers::NONE), false);
         assert!(press(&mut search, KeyCode::Esc).is_none());

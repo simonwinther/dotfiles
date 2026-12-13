@@ -1,5 +1,6 @@
 //! Disposable Ratatui picker. Scanning and fuzzy matching never run on the UI thread.
 mod confirm;
+mod folder;
 mod help;
 mod input;
 mod leader;
@@ -63,6 +64,7 @@ pub(super) struct Selection {
 enum PickerExit {
     Closed,
     SearchPdfContents(String),
+    ChooseFolder,
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +300,8 @@ fn labels(count: usize) -> Vec<String> {
 
 struct Picker {
     pdf_parent: Option<Box<Picker>>,
+    /// The wider list to restore when Esc leaves a folder scope.
+    folder_parent: Option<Box<Picker>>,
     initial: Options,
     options: Options,
     matcher: Nucleo<File>,
@@ -357,6 +361,7 @@ impl Picker {
     fn new(options: &Options) -> Self {
         Self {
             pdf_parent: None,
+            folder_parent: None,
             initial: options.clone(),
             options: options.clone(),
             matcher: matcher(),
@@ -398,7 +403,62 @@ impl Picker {
         if self.options.pdf {
             Some(leader::View::PdfFiles)
         } else {
-            self.pdf_parent.as_ref().map(|_| leader::View::AllFiles)
+            self.browsing_all_files().then_some(leader::View::AllFiles)
+        }
+    }
+
+    /// The all-files view opened from the PDF list, possibly inside a folder scope.
+    fn browsing_all_files(&self) -> bool {
+        self.pdf_parent.is_some()
+            || self
+                .folder_parent
+                .as_ref()
+                .is_some_and(|parent| parent.browsing_all_files())
+    }
+
+    fn unit(&self) -> &'static str {
+        if self.options.pdf { "PDFs" } else { "files" }
+    }
+
+    /// Folders that contain listed files, with the selected file's folder first.
+    fn folders(&self) -> Vec<folder::Folder> {
+        let snapshot = self.matcher.snapshot();
+        let current = self.current_path();
+        folder::folders(
+            &self.options.root,
+            (0..snapshot.item_count())
+                .filter_map(|i| snapshot.get_item(i).map(|item| item.data.path.as_path())),
+            current.as_deref().and_then(Path::parent),
+        )
+    }
+
+    /// Narrow this view to `folder`; Esc restores the current list exactly.
+    fn enter_folder(&mut self, folder: PathBuf) -> Result<()> {
+        if folder == self.options.root {
+            return Ok(());
+        }
+        let options = Options {
+            root: folder,
+            action: crate::Action::Pick,
+            ..self.options.clone()
+        };
+        let scan = Scan::start(&options)?;
+        let mut scoped = Self::new(&options);
+        scoped.mode = Mode::Normal;
+        scoped.follow(scan);
+        self.scan = None;
+        let parent = std::mem::replace(self, scoped);
+        self.folder_parent = Some(Box::new(parent));
+        Ok(())
+    }
+
+    fn enter_selected_folder(&mut self) -> Result<()> {
+        match self.current_path().as_deref().and_then(Path::parent) {
+            Some(folder) => self.enter_folder(folder.to_owned()),
+            None => {
+                self.error = Some("Select a file to search its folder".into());
+                Ok(())
+            }
         }
     }
 
@@ -635,6 +695,8 @@ impl Picker {
                     return Ok(Some(PickerExit::SearchPdfContents(self.query.clone())));
                 }
                 Some(leader::Action::BrowseAll) => self.browse_all_files()?,
+                Some(leader::Action::ChooseFolder) => return Ok(Some(PickerExit::ChooseFolder)),
+                Some(leader::Action::SelectedFolder) => self.enter_selected_folder()?,
                 Some(leader::Action::Select(action)) => self.pending = Some(Choice::Action(action)),
                 Some(leader::Action::Refresh) => {
                     self.refresh_scope(self.initial.root.clone(), self.initial.all)?
@@ -662,8 +724,8 @@ impl Picker {
             key
         };
         if key.code == KeyCode::Esc {
-            if let Some(pdf) = self.pdf_parent.take() {
-                *self = *pdf;
+            if let Some(previous) = self.folder_parent.take().or_else(|| self.pdf_parent.take()) {
+                *self = *previous;
                 if let Err(error) = self.refresh() {
                     self.error = Some(error.to_string());
                 }
@@ -810,23 +872,30 @@ impl Picker {
         .areas(main);
         let title = if self.options.pdf {
             "Find a PDF"
-        } else if self.pdf_parent.is_some() {
+        } else if self.browsing_all_files() {
             "Browse all files"
         } else if self.options.recent {
             "Recent files"
         } else {
             "Find a file"
         };
-        frame.render_widget(
-            Paragraph::new(title).style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
-            heading,
-        );
+        let mut heading_line = vec![Span::styled(
+            title,
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )];
+        if self.folder_parent.is_some() {
+            heading_line.push(Span::styled(
+                format!(" in {}", display_path(&self.options.root)),
+                Style::default().fg(p.accent),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(heading_line)), heading);
         if view.is_some() && self.mode == Mode::Normal {
             help::badge(frame, heading, p);
         }
         let snapshot = self.matcher.snapshot();
         let count = snapshot.matched_item_count() as usize;
-        let unit = if self.options.pdf { "PDFs" } else { "files" };
+        let unit = self.unit();
         input::QueryBar {
             text: &self.query,
             cursor: self.cursor,
@@ -966,7 +1035,7 @@ impl Picker {
                     "Space actions   / filter filenames   j/k move   Enter open PDF   Esc close\ngg/G first/last   Ctrl+D/U half page"
                 }
             }
-        } else if self.pdf_parent.is_some() {
+        } else if self.browsing_all_files() {
             match self.mode {
                 Mode::Insert => {
                     "Type to find files   Tab mark   Enter copy files   Esc normal mode"
@@ -978,6 +1047,13 @@ impl Picker {
             }
         } else {
             "Enter copy   Ctrl+O open   Ctrl+G drag   Ctrl+Y path   Tab select\nAlt+S jump   Ctrl+D/U half page   Ctrl+T sort   Ctrl+R refresh\nCtrl+A all files   Ctrl+S whole PC   Esc close"
+        };
+        let hints = if self.folder_parent.is_some() {
+            hints
+                .replace("Esc close", "Esc leave folder")
+                .replace("Esc back to PDFs", "Esc leave folder")
+        } else {
+            hints.to_owned()
         };
         frame.render_widget(
             Paragraph::new(hints).style(Style::default().fg(p.muted)),
@@ -1044,6 +1120,27 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
             if let Some(query) = content_query.take() {
                 match pdf::pick(terminal, &picker.options, query, picker.palette) {
                     Ok(pdf::Exit::Back) => picker.mode = Mode::Normal,
+                    Ok(pdf::Exit::Scope(target, query)) => {
+                        let folder = match target {
+                            pdf::ScopeTarget::Folder(folder) => Some(folder),
+                            pdf::ScopeTarget::Choose => folder::choose(
+                                terminal,
+                                picker.folders(),
+                                &picker.options.root,
+                                picker.unit(),
+                                picker.palette,
+                            )?,
+                        };
+                        if let Some(folder) = folder
+                            && let Err(error) = picker.enter_folder(folder)
+                        {
+                            picker.error = Some(error.to_string());
+                        }
+                        // Resume the same content query in the chosen scope.
+                        content_query = Some(query);
+                        redraw = true;
+                        continue;
+                    }
                     Ok(pdf::Exit::Closed) => return Ok(None),
                     Ok(pdf::Exit::Selected(selection)) => return Ok(Some(selection)),
                     Err(error) => picker.error = Some(error.to_string()),
@@ -1126,6 +1223,18 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
             match event::read()? {
                 Event::Key(key) => match picker.key(key)? {
                     Some(PickerExit::SearchPdfContents(query)) => content_query = Some(query),
+                    Some(PickerExit::ChooseFolder) => {
+                        let folders = picker.folders();
+                        if let Some(folder) = folder::choose(
+                            terminal,
+                            folders,
+                            &picker.options.root,
+                            picker.unit(),
+                            picker.palette,
+                        )? {
+                            picker.enter_folder(folder)?;
+                        }
+                    }
                     Some(PickerExit::Closed) => return Ok(None),
                     None => {}
                 },
@@ -1210,6 +1319,75 @@ mod tests {
         picker.selected = 1;
         picker.toggle(true);
         assert_eq!(picker.marked, [names[1].clone()]);
+    }
+
+    #[test]
+    fn folder_scope_narrows_to_the_selected_pdf_folder_and_escape_restores_the_list() {
+        let names = [
+            PathBuf::from("/n/ml/lectures/week2.pdf"),
+            PathBuf::from("/n/os/slides.pdf"),
+            PathBuf::from("/n/ml/lectures/week1.pdf"),
+        ];
+        let mut picker = fixture(&names);
+        picker.options.pdf = true;
+        picker.options.root = PathBuf::from("/n");
+        picker.scope = (picker.options.root.clone(), false, true, false);
+        picker.mode = Mode::Normal;
+        picker.selected = 1;
+        let folders: Vec<_> = picker
+            .folders()
+            .into_iter()
+            .map(|folder| (folder.path, folder.files))
+            .collect();
+        assert_eq!(
+            folders,
+            [
+                (PathBuf::from("/n/os"), 1),
+                (PathBuf::from("/n/ml/lectures"), 2),
+                (PathBuf::from("/n/ml"), 2),
+            ]
+        );
+
+        let press = |picker: &mut Picker, code| {
+            picker.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap()
+        };
+        press(&mut picker, KeyCode::Char(' '));
+        assert!(matches!(
+            press(&mut picker, KeyCode::Char('f')),
+            Some(PickerExit::ChooseFolder)
+        ));
+        press(&mut picker, KeyCode::Char(' '));
+        assert!(press(&mut picker, KeyCode::Char('p')).is_none());
+        assert_eq!(picker.options.root, Path::new("/n/os"));
+        assert_eq!(picker.initial.root, Path::new("/n/os"));
+        assert!(picker.options.pdf && picker.mode == Mode::Normal);
+        assert_eq!(
+            picker.filename_view().map(|view| view.bindings()[0].0),
+            Some('s')
+        );
+
+        assert!(press(&mut picker, KeyCode::Esc).is_none());
+        assert_eq!(picker.options.root, Path::new("/n"));
+        assert_eq!(picker.current_path(), Some(names[1].clone()));
+        assert!(picker.folder_parent.is_none());
+        assert!(matches!(
+            press(&mut picker, KeyCode::Esc),
+            Some(PickerExit::Closed)
+        ));
+    }
+
+    #[test]
+    fn folder_scope_inside_all_files_keeps_the_all_files_view() {
+        let mut picker = fixture(&["/n/docs/notes.txt".into()]);
+        picker.options.root = PathBuf::from("/n");
+        picker.pdf_parent = Some(Box::new(fixture(&[])));
+        picker.enter_selected_folder().unwrap();
+        assert_eq!(picker.options.root, Path::new("/n/docs"));
+        assert!(picker.browsing_all_files());
+        assert!(matches!(
+            picker.filename_view(),
+            Some(leader::View::AllFiles)
+        ));
     }
 
     #[test]

@@ -152,7 +152,9 @@ impl Options {
             match arg.to_str() {
                 Some("--root") => {
                     i += 1;
-                    options.root = PathBuf::from(args.get(i).ok_or("--root requires a directory")?);
+                    // Absolute roots keep `--root .` readable and share one index scope.
+                    options.root =
+                        std::path::absolute(args.get(i).ok_or("--root requires a directory")?)?;
                 }
                 Some("--all") => options.all = true,
                 Some("--pdf") => options.pdf = true,
