@@ -26,16 +26,13 @@
     "**/.pytest_cache": true
   },
   "terminal.integrated.fontFamily": "monospace",
-
   // Appearance
   "workbench.colorTheme": "Tokyo Night",
   "workbench.sideBar.location": "right",
   "workbench.editor.empty.hint": "hidden",
   "window.customTitleBarVisibility": "windowed",
-
   // Python and notebooks
   "python.languageServer": "Pylance",
-  "python.useEnvironmentsExtension": false,
   "python.analysis.typeCheckingMode": "standard",
   "python.analysis.indexing": true,
   "python.analysis.autoImportCompletions": true,
@@ -44,7 +41,6 @@
     "editor.defaultFormatter": "ms-python.black-formatter"
   },
   "jupyter.askForKernelRestart": false,
-
   // LaTeX
   "[latex]": {
     "editor.defaultFormatter": "James-Yu.latex-workshop",
@@ -54,10 +50,12 @@
   },
   "latex-workshop.latex.autoBuild.run": "onSave",
   "latex-workshop.formatting.latex": "latexindent",
-  "latex-workshop.intellisense.triggers.latex": ["-", "/"],
+  "latex-workshop.intellisense.triggers.latex": [
+    "-",
+    "/"
+  ],
   "latex-workshop.view.pdf.viewer": "tab",
   "latex-workshop.synctex.afterBuild.enabled": true,
-
   // JavaScript
   "[javascript]": {
     "editor.formatOnSave": false
@@ -65,7 +63,6 @@
   "[javascriptreact]": {
     "editor.formatOnSave": false
   },
-
   // Vim
   "vim.handleKeys": {
     "<C-p>": false,
@@ -80,7 +77,6 @@
   },
   "vim.useSystemClipboard": false,
   "vim.hlsearch": true,
-
   // Space opens the leader menu in Normal and Visual modes.
   "vim.leader": "<space>",
   "vim.normalModeKeyBindingsNonRecursive": [
@@ -137,7 +133,6 @@
     }
   ],
   "inlineChat.askInChat": false,
-
   // Git and Copilot
   "git.enableSmartCommit": true,
   "git.ignoreMissingGitWarning": true,
@@ -152,12 +147,13 @@
     "c": true
   },
   "github.copilot.nextEditSuggestions.enabled": false,
-
   // Remote development
   "remote.SSH.remotePlatform": {
     "gpu-cluster-mstfa": "linux",
     "192.168.0.225": "linux"
   },
   "remote.autoForwardPortsSource": "hybrid",
-  "settingsSync.ignoredSettings": []
+  "settingsSync.ignoredSettings": [],
+  "python.useEnvironmentsExtension": false,
+  "python.defaultInterpreterPath": "/etc/profiles/per-user/simon/bin/python"
 }
