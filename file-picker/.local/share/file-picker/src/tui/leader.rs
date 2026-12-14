@@ -29,6 +29,8 @@ pub(super) enum Action {
     WholeComputer,
     Refresh,
     Sort,
+    History,
+    RepeatLast,
 }
 
 pub(super) type Binding = (char, &'static str, Action);
@@ -52,6 +54,8 @@ impl View {
                 ),
                 ('r', "Refresh", Refresh),
                 ('t', "Change sort", Sort),
+                ('l', "History…", History),
+                ('.', "Repeat last", RepeatLast),
             ],
             Self::Contents => &[
                 ('f', "Choose folder…", ChooseFolder),
@@ -64,6 +68,8 @@ impl View {
                     "Open directory",
                     Select(SelectionAction::OpenDirectory),
                 ),
+                ('l', "History…", History),
+                ('.', "Repeat last", RepeatLast),
             ],
             Self::AllFiles => &[
                 ('f', "Choose folder…", ChooseFolder),
@@ -81,6 +87,7 @@ impl View {
                 ('t', "Change sort", Sort),
                 ('h', "Include hidden", IncludeHidden),
                 ('w', "Search whole PC", WholeComputer),
+                ('l', "History…", History),
             ],
         }
     }
@@ -354,6 +361,12 @@ mod tests {
             );
         }
         assert_eq!(action(View::Contents, KeyCode::Char('r')), None);
+        for view in [View::PdfFiles, View::Contents, View::AllFiles] {
+            assert_eq!(action(view, KeyCode::Char('l')), Some(Action::History));
+        }
+        for view in [View::PdfFiles, View::Contents] {
+            assert_eq!(action(view, KeyCode::Char('.')), Some(Action::RepeatLast));
+        }
         assert_eq!(
             action(View::PdfFiles, KeyCode::Char('a')),
             Some(Action::BrowseAll)

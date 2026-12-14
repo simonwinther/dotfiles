@@ -5,9 +5,10 @@ mod help;
 mod input;
 mod leader;
 mod pdf;
+mod trails;
 
 use crate::{
-    Options, Result, SortOrder, appearance_colors, executable_path, home, scan_args,
+    Options, Result, SortOrder, appearance_colors, executable_path, history, home, scan_args,
     terminate_with_parent,
 };
 use crossterm::{
@@ -65,6 +66,7 @@ enum PickerExit {
     Closed,
     SearchPdfContents(String),
     ChooseFolder,
+    History(trails::Request),
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +321,8 @@ struct Picker {
     offset: usize,
     rows: usize,
     marked: Vec<PathBuf>,
+    /// A replayed trail's file, selected once a snapshot contains it.
+    focus: Option<PathBuf>,
     jump: Option<Jump>,
     menu: Option<(PathBuf, usize)>,
     pending: Option<Choice>,
@@ -384,6 +388,7 @@ impl Picker {
             offset: 0,
             rows: 1,
             marked: Vec::new(),
+            focus: None,
             jump: None,
             menu: None,
             pending: None,
@@ -478,6 +483,74 @@ impl Picker {
         Ok(())
     }
 
+    /// The views and folders from the first list to this one, as Esc would retrace them.
+    fn steps(&self) -> Vec<history::Step> {
+        let mut chain = vec![self];
+        while let Some(parent) = chain
+            .last()
+            .and_then(|p| p.folder_parent.as_deref().or(p.pdf_parent.as_deref()))
+        {
+            chain.push(parent);
+        }
+        chain
+            .iter()
+            .rev()
+            .map(|picker| history::Step {
+                view: if picker.options.pdf {
+                    history::View::Pdfs
+                } else {
+                    history::View::Files
+                },
+                root: picker.options.root.clone(),
+                all: picker.options.all,
+                query: picker.query.clone(),
+            })
+            .collect()
+    }
+
+    /// Rebuild a trail's lists so Esc retraces it. Returns the content query
+    /// to search when the trail ended in PDF content search.
+    fn replay(&mut self, replay: trails::Replay) -> Result<Option<String>> {
+        let mut steps = replay.steps;
+        let contents = match steps.last() {
+            Some(step) if step.view == history::View::Contents => steps.pop().map(|s| s.query),
+            _ => None,
+        };
+        let mut top: Option<Picker> = None;
+        for step in steps {
+            let options = Options {
+                root: step.root,
+                all: step.all,
+                pdf: step.view == history::View::Pdfs,
+                recent: false,
+                action: crate::Action::Pick,
+                ..self.options.clone()
+            };
+            let mut next = Self::new(&options);
+            if replay.exact {
+                next.insert(&step.query);
+            }
+            if let Some(parent) = top.take() {
+                if parent.options.pdf && !options.pdf {
+                    next.pdf_parent = Some(Box::new(parent));
+                } else {
+                    next.folder_parent = Some(Box::new(parent));
+                }
+            }
+            top = Some(next);
+        }
+        let Some(mut top) = top else {
+            return Ok(contents);
+        };
+        if !replay.exact {
+            top.mode = Mode::Insert;
+        }
+        top.focus = replay.focus.filter(|_| contents.is_none());
+        top.follow(Scan::start(&top.options)?);
+        *self = top;
+        Ok(contents)
+    }
+
     fn refresh_scope(&mut self, root: PathBuf, all: bool) -> Result<()> {
         self.options.root = root;
         self.options.all = all;
@@ -559,19 +632,23 @@ impl Picker {
         // The top row follows the newest match, so files changed since the
         // cached snapshot appear under the cursor. A moved cursor, or a queued
         // action, keeps the file the user actually saw.
-        let selected = if self.selected == 0 && self.pending.is_none() {
+        let selected = if self.focus.is_some() {
+            self.focus.clone()
+        } else if self.selected == 0 && self.pending.is_none() {
             None
         } else {
             self.current_path()
         };
         let snapshot = next.snapshot();
-        self.selected = selected
-            .and_then(|path| {
-                snapshot
-                    .matched_items(..)
-                    .position(|item| item.data.path == path)
-            })
-            .unwrap_or(0);
+        let position = selected.and_then(|path| {
+            snapshot
+                .matched_items(..)
+                .position(|item| item.data.path == path)
+        });
+        self.selected = position.unwrap_or(0);
+        if position.is_some() || self.replacement_complete {
+            self.focus = None;
+        }
         if !self.marked.is_empty() {
             let present: std::collections::HashSet<_> = (0..snapshot.item_count())
                 .filter_map(|i| snapshot.get_item(i).map(|item| &item.data.path))
@@ -603,6 +680,7 @@ impl Picker {
         }
         self.selected = 0;
         self.offset = 0;
+        self.focus = None;
         self.pending = None;
         self.error = None;
     }
@@ -621,6 +699,7 @@ impl Picker {
     }
 
     fn move_by(&mut self, delta: isize) {
+        self.focus = None;
         self.selected = self
             .selected
             .saturating_add_signed(delta)
@@ -708,6 +787,12 @@ impl Picker {
                     self.refresh_scope(PathBuf::from("/"), true)?
                 }
                 Some(leader::Action::Sort) => self.toggle_sort()?,
+                Some(leader::Action::History) => {
+                    return Ok(Some(PickerExit::History(trails::Request::Browse)));
+                }
+                Some(leader::Action::RepeatLast) => {
+                    return Ok(Some(PickerExit::History(trails::Request::RepeatLast)));
+                }
                 None => {}
             }
             return Ok(None);
@@ -1099,6 +1184,94 @@ impl Picker {
     }
 }
 
+fn outcome(selection: &Selection) -> history::Outcome {
+    let (action, page) = match selection.action {
+        SelectionAction::Copy => (history::Action::Copy, None),
+        SelectionAction::Path => (history::Action::Path, None),
+        SelectionAction::Drag => (history::Action::Drag, None),
+        SelectionAction::Open => (history::Action::Open, None),
+        SelectionAction::OpenDirectory => (history::Action::OpenDirectory, None),
+        SelectionAction::Trash => (history::Action::Trash, None),
+        SelectionAction::OpenPdf(page) => (history::Action::OpenPdf, page),
+    };
+    history::Outcome {
+        action,
+        paths: selection.paths.clone(),
+        page,
+    }
+}
+
+/// The trail this session took, when it started from the PDF list and either
+/// chose something or went somewhere beyond the first list.
+fn session_trail(
+    picker: &Picker,
+    contents: Option<&str>,
+    selection: Option<&Selection>,
+) -> Option<history::Trail> {
+    let mut steps = picker.steps();
+    if steps.first()?.view != history::View::Pdfs {
+        return None;
+    }
+    if let Some(query) = contents {
+        steps.push(history::Step {
+            view: history::View::Contents,
+            root: picker.options.root.clone(),
+            all: picker.options.all,
+            query: query.to_owned(),
+        });
+    }
+    if selection.is_none() && steps.len() < 2 {
+        return None;
+    }
+    Some(history::Trail {
+        at: history::now(),
+        steps,
+        outcome: selection.map(outcome),
+    })
+}
+
+/// History is a convenience: failing to record never blocks the chosen action.
+fn record_trail(picker: &Picker, contents: Option<&str>, selection: Option<&Selection>) {
+    if let Some(path) = history::default_path()
+        && let Some(trail) = session_trail(picker, contents, selection)
+    {
+        let _ = history::append(&path, &trail);
+    }
+}
+
+/// Opens the history view or picks the latest trail, then replays the choice.
+/// Returns whether a trail was replayed and the content query it ended in.
+fn open_history(
+    terminal: &mut ratatui::DefaultTerminal,
+    picker: &mut Picker,
+    request: trails::Request,
+) -> Result<Option<Option<String>>> {
+    let Some(path) = history::default_path() else {
+        picker.error = Some("History is turned off (FILE_PICKER_HISTORY is empty)".into());
+        return Ok(None);
+    };
+    let replay = match request {
+        trails::Request::Browse => trails::choose(terminal, &path, picker.palette)?,
+        trails::Request::RepeatLast => match history::load(&path).last() {
+            Some(trail) => Some(trails::Replay::exact(trail)),
+            None => {
+                picker.error = Some("No history yet".into());
+                None
+            }
+        },
+    };
+    let Some(replay) = replay else {
+        return Ok(None);
+    };
+    match picker.replay(replay) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) => {
+            picker.error = Some(error.to_string());
+            Ok(None)
+        }
+    }
+}
+
 struct PasteMode;
 impl Drop for PasteMode {
     fn drop(&mut self) {
@@ -1119,8 +1292,17 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
         loop {
             if let Some(query) = content_query.take() {
                 match pdf::pick(terminal, &picker.options, query, picker.palette) {
-                    Ok(pdf::Exit::Back) => picker.mode = Mode::Normal,
-                    Ok(pdf::Exit::Scope(target, query)) => {
+                    Ok((pdf::Exit::Back, _)) => picker.mode = Mode::Normal,
+                    Ok((pdf::Exit::History(request), query)) => {
+                        content_query = match open_history(terminal, &mut picker, request)? {
+                            Some(replayed) => replayed,
+                            // Nothing replayed: resume the same content search.
+                            None => Some(query),
+                        };
+                        redraw = true;
+                        continue;
+                    }
+                    Ok((pdf::Exit::Scope(target, query), _)) => {
                         let folder = match target {
                             pdf::ScopeTarget::Folder(folder) => Some(folder),
                             pdf::ScopeTarget::Choose => folder::choose(
@@ -1141,8 +1323,14 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                         redraw = true;
                         continue;
                     }
-                    Ok(pdf::Exit::Closed) => return Ok(None),
-                    Ok(pdf::Exit::Selected(selection)) => return Ok(Some(selection)),
+                    Ok((pdf::Exit::Closed, query)) => {
+                        record_trail(&picker, Some(&query), None);
+                        return Ok(None);
+                    }
+                    Ok((pdf::Exit::Selected(selection), query)) => {
+                        record_trail(&picker, Some(&query), Some(&selection));
+                        return Ok(Some(selection));
+                    }
                     Err(error) => picker.error = Some(error.to_string()),
                 }
                 redraw = true;
@@ -1202,6 +1390,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                         redraw = true;
                         continue;
                     }
+                    record_trail(&picker, None, Some(&selection));
                     return Ok(Some(selection));
                 }
             }
@@ -1235,7 +1424,15 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                             picker.enter_folder(folder)?;
                         }
                     }
-                    Some(PickerExit::Closed) => return Ok(None),
+                    Some(PickerExit::History(request)) => {
+                        if let Some(contents) = open_history(terminal, &mut picker, request)? {
+                            content_query = contents;
+                        }
+                    }
+                    Some(PickerExit::Closed) => {
+                        record_trail(&picker, None, None);
+                        return Ok(None);
+                    }
                     None => {}
                 },
                 Event::Paste(text)
@@ -1389,6 +1586,73 @@ mod tests {
             picker.filename_view(),
             Some(leader::View::AllFiles)
         ));
+    }
+
+    #[test]
+    fn session_trails_replay_into_the_same_folders_queries_and_file() {
+        let week = PathBuf::from("/n/ml/week3.pdf");
+        let mut picker = fixture(&["/n/os/slides.pdf".into(), week.clone()]);
+        picker.options.pdf = true;
+        picker.options.root = PathBuf::from("/n");
+        picker.insert("week");
+        picker.enter_folder(PathBuf::from("/n/ml")).unwrap();
+        picker.insert("wk3");
+        let selection = Selection {
+            paths: vec![week.clone()],
+            action: SelectionAction::OpenPdf(None),
+        };
+        assert!(
+            session_trail(&fixture(&[]), None, None).is_none(),
+            "only PDF-picker sessions are recorded"
+        );
+        let trail = session_trail(&picker, None, Some(&selection)).unwrap();
+        assert_eq!(
+            trail
+                .steps
+                .iter()
+                .map(|s| (s.root.to_str().unwrap(), s.query.as_str()))
+                .collect::<Vec<_>>(),
+            [("/n", "week"), ("/n/ml", "wk3")]
+        );
+        let with_contents = session_trail(&picker, Some("loss"), None).unwrap();
+        assert_eq!(with_contents.steps[2].view, history::View::Contents);
+
+        let mut replayed = Picker::new(&Options::parse([]).unwrap());
+        assert_eq!(
+            replayed.replay(trails::Replay::exact(&trail)).unwrap(),
+            None
+        );
+        assert_eq!(replayed.options.root, Path::new("/n/ml"));
+        assert!(replayed.options.pdf && replayed.mode == Mode::Normal);
+        assert_eq!((replayed.query.as_str(), replayed.cursor), ("wk3", 3));
+        assert_eq!(replayed.focus, Some(week.clone()));
+        let found = matcher();
+        found.injector().push(
+            File {
+                path: week.clone(),
+                display: display_path(&week),
+            },
+            |file, columns| columns[0] = file.display.as_str().into(),
+        );
+        replayed.receive(Update::Snapshot(Box::new(found), true));
+        let start = Instant::now();
+        while !replayed.replace_if_ready() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(replayed.current_path(), Some(week));
+        assert!(replayed.focus.is_none());
+        replayed
+            .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(replayed.options.root, Path::new("/n"));
+        assert_eq!(replayed.query, "week");
+
+        let route = trails::Replay::route(with_contents.route());
+        let mut routed = Picker::new(&Options::parse([]).unwrap());
+        assert_eq!(routed.replay(route).unwrap(), Some(String::new()));
+        assert!(routed.query.is_empty() && routed.mode == Mode::Insert);
+        assert!(routed.focus.is_none());
     }
 
     #[test]

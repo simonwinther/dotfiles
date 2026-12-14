@@ -24,6 +24,29 @@ scan refreshes the list, with the newest files first.
   with **Tab** and press **Enter** to copy them together. In normal mode,
   **Space g** opens a drag card for the selection and **Space o** opens it.
 
+## History
+
+The picker remembers where each session went, not just which file it opened:
+the folders you narrowed to, whether you browsed all files or searched PDF
+contents, the queries you typed along the way, and the final action.
+
+- **Space l** opens the history view from any view. Type to fuzzy-search past
+  sessions, such as `PDFs › in uni/ml › contents “backprop” → opened week3.pdf p.12`.
+  **Tab** (or **Ctrl+R**) cycles three tabs:
+  - **Recent**: newest first. **Enter** rebuilds the same folders and queries
+    and selects the file you chose, so a second **Enter** repeats it.
+  - **Frequent**: the sessions you repeat most, with recent repeats weighing more.
+  - **Routes**: the paths through folders and views you take most often,
+    regardless of what you searched for. **Enter** walks the route and leaves
+    you typing a new query, for example in content search inside a course folder.
+- **Space .** repeats the latest session directly (PDF list and content search).
+- **Esc** after a replay retraces the session's folders, just like the original.
+- **Ctrl+X** in the history view forgets the highlighted entry.
+
+History lives in `$XDG_STATE_HOME/file-picker/history.jsonl` (normally
+`~/.local/state/file-picker/history.jsonl`), readable only by you. Set
+`FILE_PICKER_HISTORY` to another path, or to an empty value to turn it off.
+
 **Space x** asks for confirmation before moving the selected files to Trash.
 The dialog lists the selection; **y** confirms, while **Enter**, **n**, or **Esc**
 cancels. In content results, this deletes the entire PDF, not just its page.

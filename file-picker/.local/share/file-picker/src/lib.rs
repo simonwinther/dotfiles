@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod history;
 pub mod index;
 mod pdf_passages;
 mod pdf_preview;
@@ -995,6 +996,8 @@ fn terminal_request(options: &Options, executable: &Path) -> Command {
         "XDG_CACHE_HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "FILE_PICKER_HISTORY",
         "PATH",
         "NO_COLOR",
         "CLICOLOR",
@@ -1193,6 +1196,8 @@ In the all-files view, Tab marks files and Enter copies them for pasting.
 Use / to edit, Esc for normal mode, j/k to move and Enter to open the PDF.
 Esc in normal mode goes back one level.
 FILE_PICKER_INDEX overrides the SQLite cache path.
+Space l opens the history of earlier sessions; Space . repeats the latest one.
+FILE_PICKER_HISTORY overrides the history log path; an empty value disables it.
 Without an action, open the Ratatui picker in the current terminal.
 ";
 

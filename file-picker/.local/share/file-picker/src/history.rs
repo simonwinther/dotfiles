@@ -1,0 +1,505 @@
+//! Picker trails: the views, folders and queries one session passed through and
+//! what it finally did. Trails are replayed from the history view and ranked by
+//! recency, by how often the exact trail recurs, and by how often its route of
+//! views and folders recurs regardless of the queries typed along the way.
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Older trails fade: a trail from two weeks ago counts half as much as one from today.
+const HALF_LIFE_SECONDS: f64 = 14.0 * 24.0 * 3600.0;
+/// Compact the log once it grows past this size, keeping the newest trails.
+const COMPACT_BYTES: u64 = 2 * 1024 * 1024;
+const KEPT_TRAILS: usize = 5000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum View {
+    Pdfs,
+    Files,
+    Contents,
+}
+
+impl View {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Pdfs => "pdfs",
+            Self::Files => "files",
+            Self::Contents => "contents",
+        }
+    }
+
+    fn parse(key: &str) -> Option<Self> {
+        [Self::Pdfs, Self::Files, Self::Contents]
+            .into_iter()
+            .find(|view| view.key() == key)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Step {
+    pub view: View,
+    pub root: PathBuf,
+    /// Hidden, dependency and cache files were included.
+    pub all: bool,
+    pub query: String,
+}
+
+impl Step {
+    fn place(&self) -> (View, &Path, bool) {
+        (self.view, &self.root, self.all)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    Copy,
+    Path,
+    Drag,
+    Open,
+    OpenDirectory,
+    Trash,
+    OpenPdf,
+}
+
+impl Action {
+    const ALL: [Self; 7] = [
+        Self::Copy,
+        Self::Path,
+        Self::Drag,
+        Self::Open,
+        Self::OpenDirectory,
+        Self::Trash,
+        Self::OpenPdf,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Path => "path",
+            Self::Drag => "drag",
+            Self::Open => "open",
+            Self::OpenDirectory => "open-directory",
+            Self::Trash => "trash",
+            Self::OpenPdf => "open-pdf",
+        }
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Copy => "copied",
+            Self::Path => "copied path of",
+            Self::Drag => "dragged",
+            Self::Open | Self::OpenPdf => "opened",
+            Self::OpenDirectory => "opened folder of",
+            Self::Trash => "trashed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Outcome {
+    pub action: Action,
+    pub paths: Vec<PathBuf>,
+    pub page: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trail {
+    /// Unix time in seconds when the session ended.
+    pub at: u64,
+    pub steps: Vec<Step>,
+    pub outcome: Option<Outcome>,
+}
+
+impl Trail {
+    /// The views and folders visited, without the queries typed in them.
+    pub fn route(&self) -> Vec<Step> {
+        let mut route: Vec<Step> = Vec::new();
+        for step in &self.steps {
+            if route
+                .last()
+                .is_some_and(|last| last.place() == step.place())
+            {
+                continue;
+            }
+            route.push(Step {
+                query: String::new(),
+                ..step.clone()
+            });
+        }
+        route
+    }
+
+    fn to_json(&self) -> Option<Value> {
+        let text = |path: &Path| path.to_str().map(str::to_owned);
+        let steps = self
+            .steps
+            .iter()
+            .map(|step| {
+                Some(json!({
+                    "view": step.view.key(),
+                    "root": text(&step.root)?,
+                    "all": step.all,
+                    "query": step.query,
+                }))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut trail = Map::new();
+        trail.insert("at".into(), self.at.into());
+        trail.insert("steps".into(), steps.into());
+        if let Some(outcome) = &self.outcome {
+            let paths = outcome
+                .paths
+                .iter()
+                .map(|path| text(path))
+                .collect::<Option<Vec<_>>>()?;
+            trail.insert(
+                "outcome".into(),
+                json!({
+                    "action": outcome.action.key(),
+                    "paths": paths,
+                    "page": outcome.page,
+                }),
+            );
+        }
+        Some(trail.into())
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let steps = value["steps"]
+            .as_array()?
+            .iter()
+            .map(|step| {
+                Some(Step {
+                    view: View::parse(step["view"].as_str()?)?,
+                    root: PathBuf::from(step["root"].as_str()?),
+                    all: step["all"].as_bool().unwrap_or(false),
+                    query: step["query"].as_str().unwrap_or_default().to_owned(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if steps.is_empty() || steps.iter().any(|step| !step.root.is_absolute()) {
+            return None;
+        }
+        let outcome = match value.get("outcome") {
+            None | Some(Value::Null) => None,
+            Some(outcome) => {
+                let key = outcome["action"].as_str()?;
+                Some(Outcome {
+                    action: Action::ALL.into_iter().find(|a| a.key() == key)?,
+                    paths: outcome["paths"]
+                        .as_array()?
+                        .iter()
+                        .map(|path| path.as_str().map(PathBuf::from))
+                        .collect::<Option<_>>()?,
+                    page: outcome["page"].as_u64().and_then(|p| u32::try_from(p).ok()),
+                })
+            }
+        };
+        Some(Self {
+            at: value["at"].as_u64()?,
+            steps,
+            outcome,
+        })
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// `FILE_PICKER_HISTORY` overrides the log path; an empty value turns history off.
+pub fn default_path() -> Option<PathBuf> {
+    match env::var_os("FILE_PICKER_HISTORY") {
+        Some(path) if path.is_empty() => None,
+        Some(path) => Some(PathBuf::from(path)),
+        None => Some(
+            env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| crate::home().join(".local/state"))
+                .join("file-picker/history.jsonl"),
+        ),
+    }
+}
+
+/// Every readable trail, oldest first. Damaged lines are skipped.
+pub fn load(path: &Path) -> Vec<Trail> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter_map(|value| Trail::from_json(&value))
+        .collect()
+}
+
+/// Appends one trail. Trails whose paths are not valid UTF-8 are not recorded.
+pub fn append(path: &Path, trail: &Trail) -> io::Result<()> {
+    let Some(value) = trail.to_json() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut line = value.to_string();
+    line.push('\n');
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(line.as_bytes())?;
+    if fs::metadata(path)?.len() > COMPACT_BYTES {
+        let trails = load(path);
+        let keep = trails.len().saturating_sub(KEPT_TRAILS);
+        rewrite(path, &trails[keep..])?;
+    }
+    Ok(())
+}
+
+/// Removes every trail that `matches` accepts.
+pub fn forget(path: &Path, matches: impl Fn(&Trail) -> bool) -> io::Result<()> {
+    let trails: Vec<_> = load(path).into_iter().filter(|t| !matches(t)).collect();
+    rewrite(path, &trails)
+}
+
+fn rewrite(path: &Path, trails: &[Trail]) -> io::Result<()> {
+    let temporary = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    for value in trails.iter().filter_map(Trail::to_json) {
+        writeln!(file, "{value}")?;
+    }
+    file.sync_all()?;
+    fs::rename(&temporary, path)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ranking {
+    /// Newest first, one row per distinct trail.
+    Recent,
+    /// Distinct trails by how often and how recently they recur.
+    Frequent,
+    /// Multi-step routes of views and folders, ignoring queries.
+    Routes,
+}
+
+impl Ranking {
+    pub const ALL: [Self; 3] = [Self::Recent, Self::Frequent, Self::Routes];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Frequent => "Frequent",
+            Self::Routes => "Routes",
+        }
+    }
+
+    pub fn next(self, backwards: bool) -> Self {
+        let index = Self::ALL.iter().position(|r| *r == self).unwrap();
+        let step = if backwards { Self::ALL.len() - 1 } else { 1 };
+        Self::ALL[(index + step) % Self::ALL.len()]
+    }
+
+    /// Two trails belong to the same row when they share this key.
+    pub fn same(self, a: &Trail, b: &Trail) -> bool {
+        match self {
+            Self::Routes => a.route() == b.route(),
+            _ => a.steps == b.steps && a.outcome == b.outcome,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    /// The newest trail in the group; route entries carry its route only.
+    pub trail: Trail,
+    pub count: usize,
+    score: f64,
+}
+
+pub fn rank(trails: &[Trail], ranking: Ranking, now: u64) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut groups: HashMap<String, usize> = HashMap::new();
+    for trail in trails.iter().rev() {
+        let key = match ranking {
+            Ranking::Routes => {
+                let route = trail.route();
+                if route.len() < 2 {
+                    continue;
+                }
+                format!("{route:?}")
+            }
+            _ => format!("{:?}{:?}", trail.steps, trail.outcome),
+        };
+        let age = now.saturating_sub(trail.at) as f64;
+        let weight = 0.5_f64.powf(age / HALF_LIFE_SECONDS);
+        if let Some(&index) = groups.get(&key) {
+            entries[index].count += 1;
+            entries[index].score += weight;
+            continue;
+        }
+        groups.insert(key, entries.len());
+        let trail = match ranking {
+            Ranking::Routes => Trail {
+                steps: trail.route(),
+                outcome: None,
+                ..trail.clone()
+            },
+            _ => trail.clone(),
+        };
+        entries.push(Entry {
+            trail,
+            count: 1,
+            score: weight,
+        });
+    }
+    if ranking != Ranking::Recent {
+        // Stable: equal scores keep newest-first order.
+        entries.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
+    entries
+}
+
+/// A compact age such as `now`, `5m`, `3h`, `2d`, `6w` or `1y`.
+pub fn ago(at: u64, now: u64) -> String {
+    let seconds = now.saturating_sub(at);
+    for (unit, size) in [
+        ("y", 31_536_000),
+        ("w", 604_800),
+        ("d", 86_400),
+        ("h", 3600),
+        ("m", 60),
+    ] {
+        if seconds >= size {
+            return format!("{}{unit}", seconds / size);
+        }
+    }
+    "now".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(view: View, root: &str, query: &str) -> Step {
+        Step {
+            view,
+            root: root.into(),
+            all: false,
+            query: query.into(),
+        }
+    }
+
+    fn trail(at: u64, steps: Vec<Step>, opened: Option<&str>) -> Trail {
+        Trail {
+            at,
+            steps,
+            outcome: opened.map(|path| Outcome {
+                action: Action::OpenPdf,
+                paths: vec![path.into()],
+                page: Some(3),
+            }),
+        }
+    }
+
+    #[test]
+    fn trails_round_trip_and_damaged_or_foreign_lines_are_skipped() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/history.jsonl");
+        let lecture = trail(
+            10,
+            vec![
+                step(View::Pdfs, "/home/u", ""),
+                step(View::Pdfs, "/home/u/ml", "week"),
+                step(View::Contents, "/home/u/ml", "backprop “quoted”\n"),
+            ],
+            Some("/home/u/ml/week3.pdf"),
+        );
+        let closed = trail(20, vec![step(View::Files, "/", "x")], None);
+        append(&path, &lecture).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(
+                b"{broken\n{\"at\":1,\"steps\":[{\"view\":\"pdfs\",\"root\":\"relative\"}]}\n",
+            )
+            .unwrap();
+        append(&path, &closed).unwrap();
+        assert_eq!(load(&path), [lecture.clone(), closed]);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        forget(&path, |t| Ranking::Recent.same(t, &lecture)).unwrap();
+        assert_eq!(load(&path).len(), 1);
+    }
+
+    #[test]
+    fn frequent_ranks_recurring_trails_and_routes_ignore_queries() {
+        let day = 86_400;
+        let now = 100 * day;
+        let into_ml = |query: &str| {
+            vec![
+                step(View::Pdfs, "/h", ""),
+                step(View::Pdfs, "/h/ml", ""),
+                step(View::Contents, "/h/ml", query),
+            ]
+        };
+        let lone = vec![step(View::Pdfs, "/h", "taxes")];
+        let trails = [
+            trail(now - 3 * day, into_ml("loss"), Some("/h/ml/a.pdf")),
+            trail(now - 2 * day, into_ml("loss"), Some("/h/ml/a.pdf")),
+            trail(now - 2 * day, into_ml("kernel"), Some("/h/ml/b.pdf")),
+            trail(now - 60, lone.clone(), Some("/h/taxes.pdf")),
+        ];
+
+        let recent = rank(&trails, Ranking::Recent, now);
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0].trail.steps, lone);
+
+        let frequent = rank(&trails, Ranking::Frequent, now);
+        assert_eq!(frequent[0].count, 2);
+        assert_eq!(frequent[0].trail.steps, into_ml("loss"));
+
+        let routes = rank(&trails, Ranking::Routes, now);
+        assert_eq!(routes.len(), 1, "single-place sessions are not routes");
+        assert_eq!(routes[0].count, 3);
+        assert_eq!(routes[0].trail.steps, into_ml(""));
+        assert!(routes[0].trail.outcome.is_none());
+    }
+
+    #[test]
+    fn routes_merge_repeated_places_and_ages_are_compact() {
+        let repeated = trail(
+            0,
+            vec![
+                step(View::Pdfs, "/h", "a"),
+                step(View::Pdfs, "/h", "b"),
+                step(View::Files, "/h", "c"),
+            ],
+            None,
+        );
+        assert_eq!(
+            repeated.route(),
+            [step(View::Pdfs, "/h", ""), step(View::Files, "/h", "")]
+        );
+        assert_eq!(ago(100, 100), "now");
+        assert_eq!(ago(0, 7_200), "2h");
+        assert_eq!(ago(0, 90 * 86_400), "12w");
+    }
+}

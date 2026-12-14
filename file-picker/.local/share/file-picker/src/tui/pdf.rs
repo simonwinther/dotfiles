@@ -9,6 +9,7 @@ pub(super) enum Exit {
     Selected(Selection),
     /// Search the same query again inside a folder.
     Scope(ScopeTarget, String),
+    History(trails::Request),
 }
 
 pub(super) enum ScopeTarget {
@@ -104,6 +105,8 @@ impl Search {
                     let folder = selection.paths[0].parent()?.to_owned();
                     Some(Exit::Scope(ScopeTarget::Folder(folder), self.query.clone()))
                 }
+                leader::Action::History => Some(Exit::History(trails::Request::Browse)),
+                leader::Action::RepeatLast => Some(Exit::History(trails::Request::RepeatLast)),
                 _ => None,
             };
         }
@@ -318,7 +321,7 @@ pub(super) fn pick(
     options: &Options,
     query: String,
     palette: Palette,
-) -> Result<Exit> {
+) -> Result<(Exit, String)> {
     let mut search = Search::new(options.root.clone(), query);
     let mut scan = PassageScan::start(options, search.matcher.injector())?;
     let mut indexing = true;
@@ -333,7 +336,7 @@ pub(super) fn pick(
         if search.accept && !search.help.open && !status.running {
             search.accept = false;
             if let Some(exit) = search.selected(Choice::Default) {
-                return Ok(exit);
+                return Ok((exit, search.query));
             }
         }
         if redraw {
@@ -359,7 +362,7 @@ pub(super) fn pick(
                     {
                         continue;
                     }
-                    return Ok(exit);
+                    return Ok((exit, search.query));
                 }
             }
             Event::Paste(text) if !search.help.open && search.mode == Mode::Insert => {
