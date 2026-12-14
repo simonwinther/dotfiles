@@ -135,6 +135,29 @@ impl Trail {
         route
     }
 
+    /// Every query typed in this trail, each with the route that led to it.
+    pub fn searches(&self) -> Vec<Vec<Step>> {
+        let mut searches: Vec<Vec<Step>> = Vec::new();
+        for (index, step) in self.steps.iter().enumerate() {
+            if step.query.is_empty() {
+                continue;
+            }
+            let mut route = Trail {
+                steps: self.steps[..=index].to_vec(),
+                outcome: None,
+                at: self.at,
+            }
+            .route();
+            if let Some(last) = route.last_mut() {
+                last.query = step.query.clone();
+            }
+            if !searches.contains(&route) {
+                searches.push(route);
+            }
+        }
+        searches
+    }
+
     fn to_json(&self) -> Option<Value> {
         let text = |path: &Path| path.to_str().map(str::to_owned);
         let steps = self
@@ -353,17 +376,20 @@ pub enum Ranking {
     Recent,
     /// Distinct trails by how often and how recently they recur.
     Frequent,
+    /// Each distinct query and the place it was typed, by frequency.
+    Searches,
     /// Multi-step routes of views and folders, ignoring queries.
     Routes,
 }
 
 impl Ranking {
-    pub const ALL: [Self; 3] = [Self::Recent, Self::Frequent, Self::Routes];
+    pub const ALL: [Self; 4] = [Self::Recent, Self::Searches, Self::Frequent, Self::Routes];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Recent => "Recent",
             Self::Frequent => "Frequent",
+            Self::Searches => "Searches",
             Self::Routes => "Routes",
         }
     }
@@ -374,12 +400,32 @@ impl Ranking {
         Self::ALL[(index + step) % Self::ALL.len()]
     }
 
-    /// Two trails belong to the same row when they share this key.
-    pub fn same(self, a: &Trail, b: &Trail) -> bool {
+    /// The rows `trail` contributes to this tab, each a trail to replay.
+    fn rows(self, trail: &Trail) -> Vec<Trail> {
+        let bare = |steps| Trail {
+            steps,
+            outcome: None,
+            ..trail.clone()
+        };
         match self {
-            Self::Routes => a.route() == b.route(),
-            _ => a.steps == b.steps && a.outcome == b.outcome,
+            Self::Recent | Self::Frequent => vec![trail.clone()],
+            Self::Searches => trail.searches().into_iter().map(bare).collect(),
+            Self::Routes => {
+                let route = trail.route();
+                if route.len() < 2 {
+                    Vec::new()
+                } else {
+                    vec![bare(route)]
+                }
+            }
         }
+    }
+
+    /// Whether `trail` contributes to the row `entry`.
+    pub fn covers(self, trail: &Trail, entry: &Trail) -> bool {
+        self.rows(trail)
+            .iter()
+            .any(|row| row.steps == entry.steps && row.outcome == entry.outcome)
     }
 }
 
@@ -395,37 +441,22 @@ pub fn rank(trails: &[Trail], ranking: Ranking, now: u64) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut groups: HashMap<String, usize> = HashMap::new();
     for trail in trails.iter().rev() {
-        let key = match ranking {
-            Ranking::Routes => {
-                let route = trail.route();
-                if route.len() < 2 {
-                    continue;
-                }
-                format!("{route:?}")
-            }
-            _ => format!("{:?}{:?}", trail.steps, trail.outcome),
-        };
         let age = now.saturating_sub(trail.at) as f64;
         let weight = 0.5_f64.powf(age / HALF_LIFE_SECONDS);
-        if let Some(&index) = groups.get(&key) {
-            entries[index].count += 1;
-            entries[index].score += weight;
-            continue;
+        for row in ranking.rows(trail) {
+            let key = format!("{:?}{:?}", row.steps, row.outcome);
+            if let Some(&index) = groups.get(&key) {
+                entries[index].count += 1;
+                entries[index].score += weight;
+                continue;
+            }
+            groups.insert(key, entries.len());
+            entries.push(Entry {
+                trail: row,
+                count: 1,
+                score: weight,
+            });
         }
-        groups.insert(key, entries.len());
-        let trail = match ranking {
-            Ranking::Routes => Trail {
-                steps: trail.route(),
-                outcome: None,
-                ..trail.clone()
-            },
-            _ => trail.clone(),
-        };
-        entries.push(Entry {
-            trail,
-            count: 1,
-            score: weight,
-        });
     }
     if ranking != Ranking::Recent {
         // Stable: equal scores keep newest-first order.
@@ -507,7 +538,7 @@ mod tests {
             0o600
         );
 
-        forget(&path, |t| Ranking::Recent.same(t, &lecture)).unwrap();
+        forget(&path, |t| Ranking::Recent.covers(t, &lecture)).unwrap();
         assert_eq!(load(&path).len(), 1);
     }
 
@@ -562,6 +593,17 @@ mod tests {
         let frequent = rank(&trails, Ranking::Frequent, now);
         assert_eq!(frequent[0].count, 2);
         assert_eq!(frequent[0].trail.steps, into_ml("loss"));
+
+        let searches = rank(&trails, Ranking::Searches, now);
+        assert_eq!(
+            searches
+                .iter()
+                .map(|e| (e.trail.steps.last().unwrap().query.as_str(), e.count))
+                .collect::<Vec<_>>(),
+            [("loss", 2), ("taxes", 1), ("kernel", 1)]
+        );
+        assert_eq!(searches[0].trail.steps, into_ml("loss"));
+        assert!(searches.iter().all(|e| e.trail.outcome.is_none()));
 
         let routes = rank(&trails, Ranking::Routes, now);
         assert_eq!(routes.len(), 1, "single-place sessions are not routes");

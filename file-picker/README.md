@@ -32,9 +32,12 @@ contents, the queries you typed along the way, and the final action.
 
 - **Space l** opens the history view from any view. Type to fuzzy-search past
   sessions, such as `PDFs › in uni/ml › contents “backprop” → opened week3.pdf p.12`.
-  **Tab** (or **Ctrl+R**) cycles three tabs:
+  **Tab** (or **Ctrl+R**) cycles four tabs:
   - **Recent**: newest first. **Enter** rebuilds the same folders and queries
     and selects the file you chose, so a second **Enter** repeats it.
+  - **Searches**: everything you searched for: PDF names, file names and PDF
+    contents, each with the folder you searched in, most frequent first.
+    **Enter** goes back there with the same query.
   - **Frequent**: the sessions you repeat most, with recent repeats weighing more.
   - **Routes**: the paths through folders and views you take most often,
     regardless of what you searched for. **Enter** walks the route and leaves
@@ -43,8 +46,10 @@ contents, the queries you typed along the way, and the final action.
 - **Esc** after a replay retraces the session's folders, just like the original.
 - **Ctrl+X** in the history view forgets the highlighted entry.
 
-A session is saved as soon as it moves into a folder or another view, and
-updated when it ends, so closing the window any way still records its route.
+A session is saved as soon as it moves into a folder or another view, again
+when you pause typing for about a second, and when it ends, so closing the
+window any way still records its route and searches. Refining a query updates
+the search; replacing it with a different one keeps both.
 Backing out with Esc keeps the deepest trail. The history view and **Space .**
 skip the session you are in.
 

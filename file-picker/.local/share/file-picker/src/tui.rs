@@ -1220,7 +1220,7 @@ fn session_trail(
             query: query.to_owned(),
         });
     }
-    if selection.is_none() && steps.len() < 2 {
+    if selection.is_none() && steps.len() < 2 && steps.iter().all(|s| s.query.is_empty()) {
         return None;
     }
     Some(history::Trail {
@@ -1230,13 +1230,43 @@ fn session_trail(
     })
 }
 
-/// Saves this session's trail whenever it reaches a new place and again when
-/// it ends, so a window closed from outside still leaves its route behind.
-/// History is a convenience: failing to save never blocks the chosen action.
+/// How long a query must stay unchanged before it counts as a search.
+const SEARCH_SETTLE: Duration = Duration::from_millis(900);
+
+/// Saves this session's trail as soon as it reaches a new place, each query
+/// once typing pauses, and the final choice, so a window closed from outside
+/// still leaves its route and searches behind. History is a convenience:
+/// failing to save never blocks the chosen action.
 struct Recorder {
     path: Option<PathBuf>,
     session: String,
     saved: Option<history::Trail>,
+    typing: Option<(history::Trail, std::time::Instant)>,
+}
+
+fn same_place(a: &history::Step, b: &history::Step) -> bool {
+    a.view == b.view && a.root == b.root
+}
+
+/// Whether `next` clears a query that `saved` searched for.
+fn dropped_search(saved: &history::Trail, next: &history::Trail) -> bool {
+    saved
+        .steps
+        .iter()
+        .zip(&next.steps)
+        .any(|(a, b)| same_place(a, b) && !a.query.is_empty() && b.query.is_empty())
+}
+
+/// Whether `next` replaces a query `saved` searched for instead of refining
+/// it. The earlier search then stays in history as its own trail.
+fn starts_new_search(saved: &history::Trail, next: &history::Trail) -> bool {
+    dropped_search(saved, next)
+        || saved.steps.iter().zip(&next.steps).any(|(a, b)| {
+            same_place(a, b)
+                && !a.query.is_empty()
+                && !a.query.starts_with(&b.query)
+                && !b.query.starts_with(&a.query)
+        })
 }
 
 impl Recorder {
@@ -1245,6 +1275,7 @@ impl Recorder {
             path: history::default_path(),
             session: history::new_session(),
             saved: None,
+            typing: None,
         }
     }
 
@@ -1256,34 +1287,61 @@ impl Recorder {
         })
     }
 
-    /// Saves on reaching a new place. Typing alone waits for the end.
-    fn moved(&mut self, picker: &Picker, contents: Option<&str>) {
+    /// Called continuously: new places save at once, queries once they settle.
+    fn observe(&mut self, picker: &Picker, contents: Option<&str>) {
         let Some(trail) = session_trail(picker, contents, None) else {
+            self.typing = None;
             return;
         };
-        let same_place = self
-            .saved
-            .as_ref()
-            .is_some_and(|saved| saved.route() == trail.route());
-        if !same_place && !self.retreats(&trail) {
+        let saved = self.saved.as_ref();
+        let unchanged = saved.is_some_and(|s| s.steps == trail.steps);
+        let new_place = trail.route().len() > 1 && saved.is_none_or(|s| s.route() != trail.route());
+        // A cleared query is not a search; wait for the next one.
+        let cleared = saved.is_some_and(|s| dropped_search(s, &trail));
+        if unchanged || cleared || self.retreats(&trail) {
+            self.typing = None;
+        } else if new_place {
             self.write(trail);
+        } else {
+            match &self.typing {
+                Some((typed, since)) if typed.steps == trail.steps => {
+                    if since.elapsed() >= SEARCH_SETTLE {
+                        self.write(trail);
+                    }
+                }
+                _ => self.typing = Some((trail, std::time::Instant::now())),
+            }
         }
     }
 
-    /// Saves the final queries and choice. Closing after Esc keeps the deeper trail.
+    /// Saves the final queries and choice. Closing after Esc or clearing a
+    /// query keeps what was already saved.
     fn finish(&mut self, picker: &Picker, contents: Option<&str>, selection: Option<&Selection>) {
-        if let Some(trail) = session_trail(picker, contents, selection)
-            && (selection.is_some() || !self.retreats(&trail))
-        {
+        let Some(trail) = session_trail(picker, contents, selection) else {
+            return;
+        };
+        let cleared = self
+            .saved
+            .as_ref()
+            .is_some_and(|s| dropped_search(s, &trail));
+        if selection.is_some() || !(cleared || self.retreats(&trail)) {
             self.write(trail);
         }
     }
 
     fn write(&mut self, trail: history::Trail) {
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| starts_new_search(saved, &trail))
+        {
+            self.session = history::new_session();
+        }
         if let Some(path) = &self.path {
             let _ = history::save(path, &self.session, &trail);
         }
         self.saved = Some(trail);
+        self.typing = None;
     }
 }
 
@@ -1343,8 +1401,15 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
         let mut recorder = Recorder::new();
         loop {
             if let Some(query) = content_query.take() {
-                recorder.moved(&picker, Some(&query));
-                match pdf::pick(terminal, &picker.options, query, picker.palette) {
+                let mut observe = |query: &str| recorder.observe(&picker, Some(query));
+                let result = pdf::pick(
+                    terminal,
+                    &picker.options,
+                    query,
+                    picker.palette,
+                    &mut observe,
+                );
+                match result {
                     Ok((pdf::Exit::Back, _)) => picker.mode = Mode::Normal,
                     Ok((pdf::Exit::History(request), query)) => {
                         content_query =
@@ -1389,7 +1454,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                 }
                 redraw = true;
             }
-            recorder.moved(&picker, None);
+            recorder.observe(&picker, None);
             if let Some(scan) = &mut picker.scan {
                 match scan.poll() {
                     Ok((updates, finished)) => {
@@ -1719,6 +1784,7 @@ mod tests {
             path: Some(directory.path().join("history.jsonl")),
             session: "test".into(),
             saved: None,
+            typing: None,
         };
         let saved = |recorder: &Recorder| {
             history::load_except(recorder.path.as_ref().unwrap(), "other")
@@ -1729,27 +1795,71 @@ mod tests {
         let mut picker = fixture(&["/n/ml/a.pdf".into()]);
         picker.options.pdf = true;
         picker.options.root = PathBuf::from("/n");
-        recorder.moved(&picker, None);
+        recorder.observe(&picker, None);
         assert_eq!(
             saved(&recorder),
             [] as [usize; 0],
             "the first list alone is no trail"
         );
         picker.enter_folder(PathBuf::from("/n/ml")).unwrap();
-        recorder.moved(&picker, None);
+        recorder.observe(&picker, None);
         assert_eq!(saved(&recorder), [2]);
-        recorder.moved(&picker, Some("loss"));
+        recorder.observe(&picker, Some("loss"));
         assert_eq!(saved(&recorder), [3], "one session, one trail");
         picker
             .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
-        recorder.moved(&picker, None);
+        recorder.observe(&picker, None);
         recorder.finish(&picker, None, None);
         assert_eq!(saved(&recorder), [3]);
         assert!(
             history::load_except(recorder.path.as_ref().unwrap(), "test").is_empty(),
             "the history view hides the session that opened it"
         );
+    }
+
+    #[test]
+    fn recorder_saves_settled_searches_and_keeps_each_distinct_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let mut recorder = Recorder {
+            path: Some(path.clone()),
+            session: "test".into(),
+            saved: None,
+            typing: None,
+        };
+        let settle = |recorder: &mut Recorder, picker: &Picker| {
+            recorder.observe(picker, Some(&picker.query));
+            if let Some((_, since)) = &mut recorder.typing {
+                *since -= SEARCH_SETTLE;
+            }
+            recorder.observe(picker, Some(&picker.query));
+        };
+        let queries = || -> Vec<String> {
+            history::load_except(&path, "other")
+                .into_iter()
+                .map(|t| t.steps.last().unwrap().query.clone())
+                .collect()
+        };
+        let mut picker = fixture(&[]);
+        picker.options.pdf = true;
+        picker.options.root = PathBuf::from("/n");
+        recorder.observe(&picker, Some(""));
+        assert_eq!(queries(), [""], "entering content search is a new place");
+        picker.query = "lamb".into();
+        recorder.observe(&picker, Some(&picker.query));
+        assert_eq!(queries(), [""], "typing waits for a pause");
+        settle(&mut recorder, &picker);
+        picker.query = "lambert law".into();
+        settle(&mut recorder, &picker);
+        assert_eq!(queries(), ["lambert law"], "refining replaces the search");
+        picker.query = "specular".into();
+        settle(&mut recorder, &picker);
+        assert_eq!(queries(), ["lambert law", "specular"]);
+        picker.query.clear();
+        settle(&mut recorder, &picker);
+        recorder.finish(&picker, Some(""), None);
+        assert_eq!(queries(), ["lambert law", "specular"]);
     }
 
     #[test]

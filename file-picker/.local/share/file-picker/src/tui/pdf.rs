@@ -321,6 +321,7 @@ pub(super) fn pick(
     options: &Options,
     query: String,
     palette: Palette,
+    observe: &mut dyn FnMut(&str),
 ) -> Result<(Exit, String)> {
     let mut search = Search::new(options.root.clone(), query);
     let mut scan = PassageScan::start(options, search.matcher.injector())?;
@@ -331,6 +332,7 @@ pub(super) fn pick(
             indexing = false;
             redraw = true;
         }
+        observe(&search.query);
         let status = search.matcher.tick(2);
         redraw |= status.changed | search.preview.poll();
         if search.accept && !search.help.open && !status.running {

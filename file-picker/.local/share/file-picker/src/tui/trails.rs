@@ -201,10 +201,7 @@ impl Chooser {
             return;
         };
         let ranking = self.ranking;
-        let same = |trail: &Trail| match ranking {
-            Ranking::Routes => trail.route() == chosen.steps,
-            _ => ranking.same(trail, &chosen),
-        };
+        let same = |trail: &Trail| ranking.covers(trail, &chosen);
         match history::forget(&self.path, same) {
             Ok(()) => {
                 self.trails.retain(|trail| !same(trail));
@@ -297,10 +294,10 @@ impl Chooser {
         frame.render_widget(Paragraph::new(Line::from(heading)), title);
         let snapshot = self.matcher.snapshot();
         let count = snapshot.matched_item_count() as usize;
-        let unit = if self.ranking == Ranking::Routes {
-            "routes"
-        } else {
-            "trails"
+        let unit = match self.ranking {
+            Ranking::Routes => "routes",
+            Ranking::Searches => "searches",
+            _ => "trails",
         };
         input::QueryBar {
             text: &self.query,
@@ -377,6 +374,7 @@ impl Chooser {
         let detail = self.error.clone().unwrap_or_else(|| match self.ranking {
             Ranking::Recent => "Newest first; Enter lands on the same result".into(),
             Ranking::Frequent => "Most repeated trails, recent repeats weigh more".into(),
+            Ranking::Searches => "Everything you searched for, where you searched it".into(),
             Ranking::Routes => {
                 "Frequent paths through folders and views; Enter is ready to type".into()
             }
@@ -518,6 +516,17 @@ mod tests {
         assert!(replay.exact);
         assert_eq!(replay.steps, trails[1].steps);
         assert_eq!(replay.focus, None, "content results are found by query");
+
+        chooser.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(chooser.ranking, Ranking::Searches);
+        settle(&mut chooser);
+        assert_eq!(chooser.count(), 1);
+        let search = chooser.replay().unwrap();
+        assert!(search.exact && search.focus.is_none());
+        assert_eq!(
+            search.steps, trails[1].steps,
+            "lands in the same place, same query"
+        );
 
         chooser.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         chooser.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
