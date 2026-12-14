@@ -411,6 +411,7 @@ pub async fn daemon(config: config::Config) -> Result<()> {
         manager.state.power = power::discover().await;
         updates.send_replace(manager.state.clone());
     }
+    let mut wallpaper = monitors::wallpaper::Refresh::default();
     if config.monitors {
         tokio::spawn(monitors::ipc::watch(tx.clone()));
     }
@@ -458,11 +459,11 @@ pub async fn daemon(config: config::Config) -> Result<()> {
                     },
                     Some(event)=rx.recv()=>{
                         match event {
-                            Event::Displays=>{if manager.config.monitors&& let Err(e)=manager.displays().await {manager.state.displays.diagnostic=Some(e.to_string());eprintln!("displays: {e}");}},
+                            Event::Displays=>{if manager.config.monitors{if let Err(e)=manager.displays().await {manager.state.displays.diagnostic=Some(e.to_string());eprintln!("displays: {e}");}wallpaper.schedule();}},
                             Event::Bluetooth=>{if manager.config.bluetooth{manager.bluetooth().await;}},
                             Event::Resume=>{
                                 manager.rejected=None;
-                                if manager.config.monitors{let _=manager.displays().await;}
+                                if manager.config.monitors{let _=manager.displays().await;wallpaper.schedule();}
                                 if manager.config.audio{manager.audio().await;}
                                 if manager.config.bluetooth{manager.bluetooth().await;}
                                 if manager.config.power{manager.state.power=power::discover().await;}
