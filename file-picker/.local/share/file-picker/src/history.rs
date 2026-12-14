@@ -110,7 +110,7 @@ pub struct Outcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trail {
-    /// Unix time in seconds when the session ended.
+    /// Unix time in seconds when the trail was last updated.
     pub at: u64,
     pub steps: Vec<Step>,
     pub outcome: Option<Outcome>,
@@ -229,20 +229,79 @@ pub fn default_path() -> Option<PathBuf> {
     }
 }
 
-/// Every readable trail, oldest first. Damaged lines are skipped.
-pub fn load(path: &Path) -> Vec<Trail> {
+/// A trail tagged with the picker session that wrote it. A session rewrites
+/// its trail as it moves, so only its newest line counts.
+struct Record {
+    session: Option<String>,
+    trail: Trail,
+}
+
+impl Record {
+    fn to_json(&self) -> Option<Value> {
+        let mut value = self.trail.to_json()?;
+        if let Some(session) = &self.session {
+            value["session"] = session.as_str().into();
+        }
+        Some(value)
+    }
+}
+
+/// Identifies this process's session in the log.
+pub fn new_session() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{}-{nanos}", std::process::id())
+}
+
+/// Each session's newest trail, ordered by when it was last written.
+fn records(path: &Path) -> Vec<Record> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    text.lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .filter_map(|value| Trail::from_json(&value))
+    let mut records: Vec<Option<Record>> = Vec::new();
+    let mut latest: HashMap<String, usize> = HashMap::new();
+    for value in text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        let Some(trail) = Trail::from_json(&value) else {
+            continue;
+        };
+        let session = value["session"].as_str().map(str::to_owned);
+        if let Some(session) = &session
+            && let Some(previous) = latest.insert(session.clone(), records.len())
+        {
+            records[previous] = None;
+        }
+        records.push(Some(Record { session, trail }));
+    }
+    records.into_iter().flatten().collect()
+}
+
+/// Every readable trail, oldest first. Damaged lines are skipped.
+#[cfg(test)]
+pub fn load(path: &Path) -> Vec<Trail> {
+    load_except(path, "")
+}
+
+/// Trails from sessions other than `session`, oldest first.
+pub fn load_except(path: &Path, session: &str) -> Vec<Trail> {
+    records(path)
+        .into_iter()
+        .filter(|record| record.session.as_deref() != Some(session))
+        .map(|record| record.trail)
         .collect()
 }
 
-/// Appends one trail. Trails whose paths are not valid UTF-8 are not recorded.
-pub fn append(path: &Path, trail: &Trail) -> io::Result<()> {
-    let Some(value) = trail.to_json() else {
+/// Records `trail` as `session`'s current trail, replacing what it wrote
+/// before. Trails whose paths are not valid UTF-8 are not recorded.
+pub fn save(path: &Path, session: &str, trail: &Trail) -> io::Result<()> {
+    let record = Record {
+        session: (!session.is_empty()).then(|| session.to_owned()),
+        trail: trail.clone(),
+    };
+    let Some(value) = record.to_json() else {
         return Ok(());
     };
     if let Some(parent) = path.parent() {
@@ -257,20 +316,23 @@ pub fn append(path: &Path, trail: &Trail) -> io::Result<()> {
         .open(path)?
         .write_all(line.as_bytes())?;
     if fs::metadata(path)?.len() > COMPACT_BYTES {
-        let trails = load(path);
-        let keep = trails.len().saturating_sub(KEPT_TRAILS);
-        rewrite(path, &trails[keep..])?;
+        let records = records(path);
+        let keep = records.len().saturating_sub(KEPT_TRAILS);
+        rewrite(path, &records[keep..])?;
     }
     Ok(())
 }
 
 /// Removes every trail that `matches` accepts.
 pub fn forget(path: &Path, matches: impl Fn(&Trail) -> bool) -> io::Result<()> {
-    let trails: Vec<_> = load(path).into_iter().filter(|t| !matches(t)).collect();
-    rewrite(path, &trails)
+    let records: Vec<_> = records(path)
+        .into_iter()
+        .filter(|record| !matches(&record.trail))
+        .collect();
+    rewrite(path, &records)
 }
 
-fn rewrite(path: &Path, trails: &[Trail]) -> io::Result<()> {
+fn rewrite(path: &Path, records: &[Record]) -> io::Result<()> {
     let temporary = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
     let mut file = OpenOptions::new()
         .create(true)
@@ -278,7 +340,7 @@ fn rewrite(path: &Path, trails: &[Trail]) -> io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(&temporary)?;
-    for value in trails.iter().filter_map(Trail::to_json) {
+    for value in records.iter().filter_map(Record::to_json) {
         writeln!(file, "{value}")?;
     }
     file.sync_all()?;
@@ -428,7 +490,7 @@ mod tests {
             Some("/home/u/ml/week3.pdf"),
         );
         let closed = trail(20, vec![step(View::Files, "/", "x")], None);
-        append(&path, &lecture).unwrap();
+        save(&path, "", &lecture).unwrap();
         fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -437,7 +499,7 @@ mod tests {
                 b"{broken\n{\"at\":1,\"steps\":[{\"view\":\"pdfs\",\"root\":\"relative\"}]}\n",
             )
             .unwrap();
-        append(&path, &closed).unwrap();
+        save(&path, "", &closed).unwrap();
         assert_eq!(load(&path), [lecture.clone(), closed]);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
@@ -447,6 +509,31 @@ mod tests {
 
         forget(&path, |t| Ranking::Recent.same(t, &lecture)).unwrap();
         assert_eq!(load(&path).len(), 1);
+    }
+
+    #[test]
+    fn a_session_keeps_only_its_newest_trail_and_can_be_excluded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let first = trail(1, vec![step(View::Pdfs, "/h", "")], None);
+        let deeper = trail(
+            2,
+            vec![step(View::Pdfs, "/h", ""), step(View::Pdfs, "/h/ml", "")],
+            None,
+        );
+        let other = trail(3, vec![step(View::Pdfs, "/h", "x")], None);
+        save(&path, "a", &first).unwrap();
+        save(&path, "b", &other).unwrap();
+        save(&path, "a", &deeper).unwrap();
+        assert_eq!(load(&path), [other.clone(), deeper]);
+        assert_eq!(load_except(&path, "a"), [other]);
+        forget(&path, |t| t.at == 3).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"session\":\"a\"")
+        );
+        assert_eq!(load_except(&path, "a"), []);
     }
 
     #[test]

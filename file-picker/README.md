@@ -43,6 +43,11 @@ contents, the queries you typed along the way, and the final action.
 - **Esc** after a replay retraces the session's folders, just like the original.
 - **Ctrl+X** in the history view forgets the highlighted entry.
 
+A session is saved as soon as it moves into a folder or another view, and
+updated when it ends, so closing the window any way still records its route.
+Backing out with Esc keeps the deepest trail. The history view and **Space .**
+skip the session you are in.
+
 History lives in `$XDG_STATE_HOME/file-picker/history.jsonl` (normally
 `~/.local/state/file-picker/history.jsonl`), readable only by you. Set
 `FILE_PICKER_HISTORY` to another path, or to an empty value to turn it off.

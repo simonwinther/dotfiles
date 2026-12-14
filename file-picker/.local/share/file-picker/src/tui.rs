@@ -1230,12 +1230,60 @@ fn session_trail(
     })
 }
 
-/// History is a convenience: failing to record never blocks the chosen action.
-fn record_trail(picker: &Picker, contents: Option<&str>, selection: Option<&Selection>) {
-    if let Some(path) = history::default_path()
-        && let Some(trail) = session_trail(picker, contents, selection)
-    {
-        let _ = history::append(&path, &trail);
+/// Saves this session's trail whenever it reaches a new place and again when
+/// it ends, so a window closed from outside still leaves its route behind.
+/// History is a convenience: failing to save never blocks the chosen action.
+struct Recorder {
+    path: Option<PathBuf>,
+    session: String,
+    saved: Option<history::Trail>,
+}
+
+impl Recorder {
+    fn new() -> Self {
+        Self {
+            path: history::default_path(),
+            session: history::new_session(),
+            saved: None,
+        }
+    }
+
+    /// Whether `trail` only backs out of the route already saved.
+    fn retreats(&self, trail: &history::Trail) -> bool {
+        self.saved.as_ref().is_some_and(|saved| {
+            let (saved, route) = (saved.route(), trail.route());
+            route.len() < saved.len() && saved.starts_with(&route)
+        })
+    }
+
+    /// Saves on reaching a new place. Typing alone waits for the end.
+    fn moved(&mut self, picker: &Picker, contents: Option<&str>) {
+        let Some(trail) = session_trail(picker, contents, None) else {
+            return;
+        };
+        let same_place = self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.route() == trail.route());
+        if !same_place && !self.retreats(&trail) {
+            self.write(trail);
+        }
+    }
+
+    /// Saves the final queries and choice. Closing after Esc keeps the deeper trail.
+    fn finish(&mut self, picker: &Picker, contents: Option<&str>, selection: Option<&Selection>) {
+        if let Some(trail) = session_trail(picker, contents, selection)
+            && (selection.is_some() || !self.retreats(&trail))
+        {
+            self.write(trail);
+        }
+    }
+
+    fn write(&mut self, trail: history::Trail) {
+        if let Some(path) = &self.path {
+            let _ = history::save(path, &self.session, &trail);
+        }
+        self.saved = Some(trail);
     }
 }
 
@@ -1244,15 +1292,18 @@ fn record_trail(picker: &Picker, contents: Option<&str>, selection: Option<&Sele
 fn open_history(
     terminal: &mut ratatui::DefaultTerminal,
     picker: &mut Picker,
+    recorder: &Recorder,
     request: trails::Request,
 ) -> Result<Option<Option<String>>> {
-    let Some(path) = history::default_path() else {
+    let Some(path) = &recorder.path else {
         picker.error = Some("History is turned off (FILE_PICKER_HISTORY is empty)".into());
         return Ok(None);
     };
     let replay = match request {
-        trails::Request::Browse => trails::choose(terminal, &path, picker.palette)?,
-        trails::Request::RepeatLast => match history::load(&path).last() {
+        trails::Request::Browse => {
+            trails::choose(terminal, path, &recorder.session, picker.palette)?
+        }
+        trails::Request::RepeatLast => match history::load_except(path, &recorder.session).last() {
             Some(trail) => Some(trails::Replay::exact(trail)),
             None => {
                 picker.error = Some("No history yet".into());
@@ -1289,16 +1340,19 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
         let _paste = PasteMode;
         let mut redraw = true;
         let mut content_query = initial_content.map(str::to_owned);
+        let mut recorder = Recorder::new();
         loop {
             if let Some(query) = content_query.take() {
+                recorder.moved(&picker, Some(&query));
                 match pdf::pick(terminal, &picker.options, query, picker.palette) {
                     Ok((pdf::Exit::Back, _)) => picker.mode = Mode::Normal,
                     Ok((pdf::Exit::History(request), query)) => {
-                        content_query = match open_history(terminal, &mut picker, request)? {
-                            Some(replayed) => replayed,
-                            // Nothing replayed: resume the same content search.
-                            None => Some(query),
-                        };
+                        content_query =
+                            match open_history(terminal, &mut picker, &recorder, request)? {
+                                Some(replayed) => replayed,
+                                // Nothing replayed: resume the same content search.
+                                None => Some(query),
+                            };
                         redraw = true;
                         continue;
                     }
@@ -1324,17 +1378,18 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                         continue;
                     }
                     Ok((pdf::Exit::Closed, query)) => {
-                        record_trail(&picker, Some(&query), None);
+                        recorder.finish(&picker, Some(&query), None);
                         return Ok(None);
                     }
                     Ok((pdf::Exit::Selected(selection), query)) => {
-                        record_trail(&picker, Some(&query), Some(&selection));
+                        recorder.finish(&picker, Some(&query), Some(&selection));
                         return Ok(Some(selection));
                     }
                     Err(error) => picker.error = Some(error.to_string()),
                 }
                 redraw = true;
             }
+            recorder.moved(&picker, None);
             if let Some(scan) = &mut picker.scan {
                 match scan.poll() {
                     Ok((updates, finished)) => {
@@ -1390,7 +1445,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                         redraw = true;
                         continue;
                     }
-                    record_trail(&picker, None, Some(&selection));
+                    recorder.finish(&picker, None, Some(&selection));
                     return Ok(Some(selection));
                 }
             }
@@ -1425,12 +1480,14 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                         }
                     }
                     Some(PickerExit::History(request)) => {
-                        if let Some(contents) = open_history(terminal, &mut picker, request)? {
+                        if let Some(contents) =
+                            open_history(terminal, &mut picker, &recorder, request)?
+                        {
                             content_query = contents;
                         }
                     }
                     Some(PickerExit::Closed) => {
-                        record_trail(&picker, None, None);
+                        recorder.finish(&picker, None, None);
                         return Ok(None);
                     }
                     None => {}
@@ -1653,6 +1710,46 @@ mod tests {
         assert_eq!(routed.replay(route).unwrap(), Some(String::new()));
         assert!(routed.query.is_empty() && routed.mode == Mode::Insert);
         assert!(routed.focus.is_none());
+    }
+
+    #[test]
+    fn recorder_saves_each_new_place_and_keeps_the_deeper_trail_after_esc() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut recorder = Recorder {
+            path: Some(directory.path().join("history.jsonl")),
+            session: "test".into(),
+            saved: None,
+        };
+        let saved = |recorder: &Recorder| {
+            history::load_except(recorder.path.as_ref().unwrap(), "other")
+                .into_iter()
+                .map(|t| t.steps.len())
+                .collect::<Vec<_>>()
+        };
+        let mut picker = fixture(&["/n/ml/a.pdf".into()]);
+        picker.options.pdf = true;
+        picker.options.root = PathBuf::from("/n");
+        recorder.moved(&picker, None);
+        assert_eq!(
+            saved(&recorder),
+            [] as [usize; 0],
+            "the first list alone is no trail"
+        );
+        picker.enter_folder(PathBuf::from("/n/ml")).unwrap();
+        recorder.moved(&picker, None);
+        assert_eq!(saved(&recorder), [2]);
+        recorder.moved(&picker, Some("loss"));
+        assert_eq!(saved(&recorder), [3], "one session, one trail");
+        picker
+            .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        recorder.moved(&picker, None);
+        recorder.finish(&picker, None, None);
+        assert_eq!(saved(&recorder), [3]);
+        assert!(
+            history::load_except(recorder.path.as_ref().unwrap(), "test").is_empty(),
+            "the history view hides the session that opened it"
+        );
     }
 
     #[test]

@@ -395,9 +395,11 @@ impl Chooser {
 pub(super) fn choose(
     terminal: &mut ratatui::DefaultTerminal,
     path: &Path,
+    session: &str,
     palette: Palette,
 ) -> Result<Option<Replay>> {
-    let mut chooser = Chooser::new(path.to_owned(), history::load(path), history::now());
+    let trails = history::load_except(path, session);
+    let mut chooser = Chooser::new(path.to_owned(), trails, history::now());
     let mut accept = false;
     loop {
         let running = chooser.matcher.tick(2).running;
@@ -500,7 +502,7 @@ mod tests {
             },
         ];
         for trail in &trails {
-            history::append(&path, trail).unwrap();
+            history::save(&path, "", trail).unwrap();
         }
         let mut chooser = Chooser::new(path.clone(), history::load(&path), now);
         settle(&mut chooser);
