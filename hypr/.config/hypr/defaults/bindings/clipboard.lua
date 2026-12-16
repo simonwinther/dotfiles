@@ -10,6 +10,11 @@ hl.bind(
     { description = "Universal paste (uploads images to SSH sessions)" }
 )
 hl.bind(
+    "CTRL + V",
+    hl.dsp.exec_cmd("ssh-paste-image ctrl-v"),
+    { description = "Paste (uploads images to SSH sessions)" }
+)
+hl.bind(
     "SUPER + X",
     hl.dsp.send_shortcut({ mods = "CTRL", key = "X", window = "activewindow" }),
     { description = "Universal cut" }

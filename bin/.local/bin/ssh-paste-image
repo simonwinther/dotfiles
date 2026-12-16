@@ -3,9 +3,14 @@
 # remote host. When the clipboard holds an image, a terminal is focused and an
 # interactive SSH session is open, the image is uploaded to a private tmpfs
 # directory on that host and its remote path is pasted instead, which both
-# agents attach as an image. Everything else gets the normal universal paste.
+# agents attach as an image. Everything else gets a normal paste: Shift+Insert
+# by default, or the original keystroke when run as `ssh-paste-image ctrl-v`, so
+# a bound Ctrl+V keeps working unchanged in every other application.
 
 set -euo pipefail
+
+fallback_shortcut=(SHIFT Insert)
+[[ ${1:-} == ctrl-v ]] && fallback_shortcut=(CTRL V)
 
 restore_clipboard_delay=0.5
 
@@ -18,7 +23,7 @@ send_shortcut() {
 }
 
 universal_paste() {
-  send_shortcut SHIFT Insert
+  send_shortcut "${fallback_shortcut[@]}"
 }
 
 notify() {
