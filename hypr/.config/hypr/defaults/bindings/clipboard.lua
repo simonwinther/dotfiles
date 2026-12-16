@@ -6,13 +6,8 @@ hl.bind(
 )
 hl.bind(
     "SUPER + V",
-    hl.dsp.send_shortcut({ mods = "SHIFT", key = "Insert", window = "activewindow" }),
-    { description = "Universal paste" }
-)
-hl.bind(
-    "SUPER + SHIFT + V",
     hl.dsp.exec_cmd("ssh-paste-image"),
-    { description = "Paste clipboard image into a remote agent over SSH" }
+    { description = "Universal paste (uploads images to SSH sessions)" }
 )
 hl.bind(
     "SUPER + X",

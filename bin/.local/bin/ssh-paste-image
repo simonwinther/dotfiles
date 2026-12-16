@@ -1,28 +1,67 @@
 #!/usr/bin/env bash
-# Paste the clipboard image into a terminal whose agent (Claude Code, Codex)
-# runs on a remote host. The image is uploaded to a private tmpfs directory on
-# the host and its remote path is pasted instead, which both agents attach as an
-# image. Without an image on the clipboard this behaves like a normal paste.
+# Universal paste that also works for agents (Claude Code, Codex) running on a
+# remote host. When the clipboard holds an image, a terminal is focused and an
+# interactive SSH session is open, the image is uploaded to a private tmpfs
+# directory on that host and its remote path is pasted instead, which both
+# agents attach as an image. Everything else gets the normal universal paste.
 
 set -euo pipefail
 
-remote_host=${SSH_PASTE_IMAGE_HOST:-netcup-vps}
 restore_clipboard_delay=0.5
 
-window_address=$(hyprctl activewindow -j | jq -r '.address')
+active_window=$(hyprctl activewindow -j)
+window_address=$(jq -r '.address' <<<"$active_window")
+window_class=$(jq -r '.class' <<<"$active_window")
 
-paste_into_active_window() {
-  hyprctl eval "hl.dispatch(hl.dsp.send_shortcut({ mods = \"CTRL SHIFT\", key = \"V\", window = \"address:${window_address}\" }))" >/dev/null
+send_shortcut() {
+  hyprctl eval "hl.dispatch(hl.dsp.send_shortcut({ mods = \"$1\", key = \"$2\", window = \"address:${window_address}\" }))" >/dev/null
+}
+
+universal_paste() {
+  send_shortcut SHIFT Insert
 }
 
 notify() {
   notify-send --app-name=ssh-paste-image "$@" || true
 }
 
+# Prints the destination of each interactive ssh client (one with a terminal),
+# skipping ControlMaster processes and the values of options that take one.
+interactive_ssh_hosts() {
+  ps -u "$USER" -o tty=,args= | while read -r tty command arguments; do
+    [[ $tty != "?" && ${command##*/} == ssh ]] || continue
+    read -ra words <<<"$arguments"
+    skip_next=false
+    for word in "${words[@]}"; do
+      if $skip_next; then skip_next=false; continue; fi
+      case $word in
+        -[BbcDEeFIiJLlmOoPpQRSWw]) skip_next=true ;;
+        -*) ;;
+        *) printf '%s\n' "${word#*@}"; break ;;
+      esac
+    done
+  done | sort -u
+}
+
 image_type=$(wl-paste --list-types 2>/dev/null | grep -m1 -xE 'image/(png|jpeg|gif|webp)' || true)
-if [[ -z $image_type ]]; then
-  paste_into_active_window
+if [[ -z $image_type || $window_class != com.mitchellh.ghostty ]]; then
+  universal_paste
   exit 0
+fi
+
+if [[ -n ${SSH_PASTE_IMAGE_HOST:-} ]]; then
+  remote_host=$SSH_PASTE_IMAGE_HOST
+else
+  mapfile -t ssh_hosts < <(interactive_ssh_hosts)
+  case ${#ssh_hosts[@]} in
+    0) universal_paste; exit 0 ;;
+    1) remote_host=${ssh_hosts[0]} ;;
+    *)
+      notify --urgency=critical "Several SSH sessions open" \
+        "Set SSH_PASTE_IMAGE_HOST to one of: ${ssh_hosts[*]}"
+      exit 1
+      ;;
+  esac
 fi
 
 local_image=$(mktemp --tmpdir="${XDG_RUNTIME_DIR:-/tmp}" ssh-paste-image.XXXXXX)
@@ -49,6 +88,6 @@ if ! remote_path=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote_host" \
 fi
 
 wl-copy -- "$remote_path "
-paste_into_active_window
+send_shortcut "CTRL SHIFT" V
 sleep "$restore_clipboard_delay"
 wl-copy --type "$image_type" <"$local_image"
