@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Paste the clipboard image into a terminal whose agent (Claude Code, Codex)
+# runs on a remote host. The image is uploaded to a private tmpfs directory on
+# the host and its remote path is pasted instead, which both agents attach as an
+# image. Without an image on the clipboard this behaves like a normal paste.
+
+set -euo pipefail
+
+remote_host=${SSH_PASTE_IMAGE_HOST:-netcup-vps}
+restore_clipboard_delay=0.5
+
+window_address=$(hyprctl activewindow -j | jq -r '.address')
+
+paste_into_active_window() {
+  hyprctl eval "hl.dispatch(hl.dsp.send_shortcut({ mods = \"CTRL SHIFT\", key = \"V\", window = \"address:${window_address}\" }))" >/dev/null
+}
+
+notify() {
+  notify-send --app-name=ssh-paste-image "$@" || true
+}
+
+image_type=$(wl-paste --list-types 2>/dev/null | grep -m1 -xE 'image/(png|jpeg|gif|webp)' || true)
+if [[ -z $image_type ]]; then
+  paste_into_active_window
+  exit 0
+fi
+
+local_image=$(mktemp --tmpdir="${XDG_RUNTIME_DIR:-/tmp}" ssh-paste-image.XXXXXX)
+trap 'rm -f "$local_image"' EXIT
+wl-paste --no-newline --type "$image_type" >"$local_image"
+
+extension=${image_type#image/}
+[[ $extension == jpeg ]] && extension=jpg
+image_name="$(sha256sum "$local_image" | cut -c1-16).${extension}"
+
+# /tmp on the host is a tmpfs that systemd-tmpfiles ages out after 10 days.
+upload_script='set -e
+dir="/tmp/pasted-images-$(id -un)"
+mkdir -p -m 700 "$dir"
+chmod 700 "$dir"
+target="$dir/$1"
+[ -s "$target" ] || { cat >"$target.part" && mv "$target.part" "$target"; }
+printf "%s" "$target"'
+
+if ! remote_path=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote_host" \
+  "sh -c '$upload_script' upload $image_name" <"$local_image"); then
+  notify --urgency=critical "Image upload failed" "Could not copy the clipboard image to ${remote_host}."
+  exit 1
+fi
+
+wl-copy -- "$remote_path "
+paste_into_active_window
+sleep "$restore_clipboard_delay"
+wl-copy --type "$image_type" <"$local_image"
