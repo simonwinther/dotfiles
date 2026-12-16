@@ -75,15 +75,14 @@ shell-integration-features = no-cursor
 # Clipboard
 # ------------------------------------------------------------
 
-# btw: If I do this, I can't use V-BLOCK in Neovim
-#
-# # Use Ctrl+V to paste
-# keybind = ctrl+v=paste_from_clipboard
-# keybind = performable:ctrl+c=copy_to_clipboard
-#
-# # Remove the default Ctrl+Shift+C/V bindings
-# keybind = ctrl+shift+c=unbind
-# keybind = ctrl+shift+v=unbind
+# Ctrl+V pastes and Ctrl+C copies a selection (without one it still sends
+# SIGINT). Neovim never sees Ctrl+V, so use its built-in Ctrl+Q for V-BLOCK.
+keybind = ctrl+v=paste_from_clipboard
+keybind = performable:ctrl+c=copy_to_clipboard
+
+# Remove the default Ctrl+Shift+C/V bindings
+keybind = ctrl+shift+c=unbind
+keybind = ctrl+shift+v=unbind
 
 
 # ------------------------------------------------------------

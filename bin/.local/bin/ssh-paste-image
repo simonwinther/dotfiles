@@ -1,34 +1,27 @@
 #!/usr/bin/env bash
-# Universal paste that also works for agents (Claude Code, Codex) running on a
-# remote host. When the clipboard holds an image, a terminal is focused and an
-# interactive SSH session is open, the image is uploaded to a private tmpfs
-# directory on that host and its remote path is pasted instead, which both
-# agents attach as an image. Everything else gets a normal paste: Shift+Insert
-# by default, or the original keystroke when run as `ssh-paste-image ctrl-v`, so
-# a bound Ctrl+V keeps working unchanged in every other application.
+# Paste the clipboard image into an agent (Claude Code, Codex) running over SSH
+# in the focused Ghostty window. The image is uploaded to a private tmpfs
+# directory on the host and its remote path is pasted, which both agents attach
+# as an image. The SSH host is taken from the single interactive ssh client, or
+# from SSH_PASTE_IMAGE_HOST.
 
 set -euo pipefail
 
-fallback_shortcut=(SHIFT Insert)
-[[ ${1:-} == ctrl-v ]] && fallback_shortcut=(CTRL V)
-
 restore_clipboard_delay=0.5
-
-active_window=$(hyprctl activewindow -j)
-window_address=$(jq -r '.address' <<<"$active_window")
-window_class=$(jq -r '.class' <<<"$active_window")
-
-send_shortcut() {
-  hyprctl eval "hl.dispatch(hl.dsp.send_shortcut({ mods = \"$1\", key = \"$2\", window = \"address:${window_address}\" }))" >/dev/null
-}
-
-universal_paste() {
-  send_shortcut "${fallback_shortcut[@]}"
-}
 
 notify() {
   notify-send --app-name=ssh-paste-image "$@" || true
 }
+
+fail() {
+  notify --urgency=critical "$@"
+  exit 1
+}
+
+active_window=$(hyprctl activewindow -j)
+window_address=$(jq -r '.address' <<<"$active_window")
+[[ $(jq -r '.class' <<<"$active_window") == com.mitchellh.ghostty ]] ||
+  fail "No terminal focused" "Focus the Ghostty window running the SSH session."
 
 # Prints the destination of each interactive ssh client (one with a terminal),
 # skipping ControlMaster processes and the values of options that take one.
@@ -49,23 +42,16 @@ interactive_ssh_hosts() {
 }
 
 image_type=$(wl-paste --list-types 2>/dev/null | grep -m1 -xE 'image/(png|jpeg|gif|webp)' || true)
-if [[ -z $image_type || $window_class != com.mitchellh.ghostty ]]; then
-  universal_paste
-  exit 0
-fi
+[[ -n $image_type ]] || fail "No image on the clipboard" "Copy an image first."
 
 if [[ -n ${SSH_PASTE_IMAGE_HOST:-} ]]; then
   remote_host=$SSH_PASTE_IMAGE_HOST
 else
   mapfile -t ssh_hosts < <(interactive_ssh_hosts)
   case ${#ssh_hosts[@]} in
-    0) universal_paste; exit 0 ;;
+    0) fail "No SSH session open" "Start an ssh session in the terminal first." ;;
     1) remote_host=${ssh_hosts[0]} ;;
-    *)
-      notify --urgency=critical "Several SSH sessions open" \
-        "Set SSH_PASTE_IMAGE_HOST to one of: ${ssh_hosts[*]}"
-      exit 1
-      ;;
+    *) fail "Several SSH sessions open" "Set SSH_PASTE_IMAGE_HOST to one of: ${ssh_hosts[*]}" ;;
   esac
 fi
 
@@ -86,13 +72,11 @@ target="$dir/$1"
 [ -s "$target" ] || { cat >"$target.part" && mv "$target.part" "$target"; }
 printf "%s" "$target"'
 
-if ! remote_path=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote_host" \
-  "sh -c '$upload_script' upload $image_name" <"$local_image"); then
-  notify --urgency=critical "Image upload failed" "Could not copy the clipboard image to ${remote_host}."
-  exit 1
-fi
+remote_path=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote_host" \
+  "sh -c '$upload_script' upload $image_name" <"$local_image") ||
+  fail "Image upload failed" "Could not copy the clipboard image to ${remote_host}."
 
 wl-copy -- "$remote_path "
-send_shortcut "CTRL SHIFT" V
+hyprctl eval "hl.dispatch(hl.dsp.send_shortcut({ mods = \"CTRL\", key = \"V\", window = \"address:${window_address}\" }))" >/dev/null
 sleep "$restore_clipboard_delay"
 wl-copy --type "$image_type" <"$local_image"
