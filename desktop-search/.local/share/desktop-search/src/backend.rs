@@ -18,6 +18,7 @@ pub struct Backend {
     pub config: Config,
     pub paths: Paths,
     pub store: Mutex<Store>,
+    pub reader: Mutex<Store>,
     pub applications: Mutex<Catalog>,
     pub events: Events,
     pub paused: AtomicBool,
@@ -46,6 +47,7 @@ impl Backend {
             Arc::new(Self {
                 config,
                 paths,
+                reader: Mutex::new(store.reader()?),
                 store: Mutex::new(store),
                 applications: Mutex::new(Catalog::default()),
                 events: Events::default(),

@@ -2,7 +2,7 @@
 use crate::{
     backend::Backend,
     config::private_directory,
-    store::{Capture, supported_mime},
+    store::{Capture, Store, supported_mime},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -181,20 +181,30 @@ impl Incoming {
             return Ok(());
         }
         self.file.rewind()?;
-        let mut store = backend.store.lock().unwrap();
-        if backend.paused.load(Ordering::Acquire)
-            || self.transfer.generation != backend.capture_generation.load(Ordering::Acquire)
-        {
+        let current = || {
+            !backend.paused.load(Ordering::Acquire)
+                && self.transfer.generation == backend.capture_generation.load(Ordering::Acquire)
+        };
+        if !current() {
             return Ok(());
         }
-        store.capture(Capture {
-            mime: &self.transfer.mime,
-            reader: &mut self.file,
-            identifier: None,
-            pinned: false,
-            label: None,
-            import_position: Some(self.transfer.position),
-        })?;
+        let staged = Store::stage(
+            &backend.paths.state.join("blobs"),
+            backend.config.max_payload_mib * 1024 * 1024,
+            Capture {
+                mime: &self.transfer.mime,
+                reader: &mut self.file,
+                identifier: None,
+                pinned: false,
+                label: None,
+                import_position: Some(self.transfer.position),
+            },
+        )?;
+        let mut store = backend.store.lock().unwrap();
+        if !current() {
+            return Ok(());
+        }
+        store.commit_capture(staged)?;
         drop(store);
         backend.events.notify("clipboard");
         Ok(())

@@ -58,7 +58,7 @@ pub fn query(
         }
         let mut entries = match provider.as_str() {
             "clipboard" => {
-                let store = backend.store.lock().unwrap();
+                let store = backend.reader.lock().unwrap();
                 let mode = if request.mode.is_empty() {
                     store.setting("clipboard_mode")?
                 } else {
@@ -123,7 +123,7 @@ fn match_score(query: &str, text: &str, exact: bool) -> Option<(i32, Vec<i32>)> 
 
 fn rank(backend: &Backend, items: &mut Vec<Item>, query: &str, exact: bool) -> Result<()> {
     let usage: HashMap<(String, String), i64> = {
-        let store = backend.store.lock().unwrap();
+        let store = backend.reader.lock().unwrap();
         let mut statement = store
             .db
             .prepare("SELECT provider,id,count FROM usage ORDER BY last_used DESC LIMIT 10000")?;
@@ -133,9 +133,10 @@ fn rank(backend: &Backend, items: &mut Vec<Item>, query: &str, exact: bool) -> R
     };
     items.retain_mut(|item| {
         let main = match_score(query, &item.text, exact);
-        let detail = match_score(query, &format!("{} {}", item.subtext, item.preview), exact);
-        let Some((score, positions)) = main.or(detail.map(|(score, _)| (score - 100, vec![])))
-        else {
+        let Some((score, positions)) = main.or_else(|| {
+            match_score(query, &format!("{} {}", item.subtext, item.preview), exact)
+                .map(|(score, _)| (score - 100, vec![]))
+        }) else {
             return false;
         };
         item.score += score

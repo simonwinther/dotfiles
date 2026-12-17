@@ -23,8 +23,6 @@ unicode_names2 = "4"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-
-[dev-dependencies]
 tempfile = "=3.27.0"
 
 [profile.release]

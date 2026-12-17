@@ -7,11 +7,9 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 const PREVIEW_CHARS: usize = 20_000;
-static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 pub struct Store {
     pub db: Connection,
@@ -29,6 +27,14 @@ pub struct Capture<'a> {
     // Imported entries use negative positions; live selections use a monotonic
     // positive position assigned before their payload starts transferring.
     pub import_position: Option<i64>,
+}
+
+pub struct StagedCapture<'a> {
+    capture: Capture<'a>,
+    temporary: tempfile::NamedTempFile,
+    hash: String,
+    text: String,
+    preview: String,
 }
 
 impl Store {
@@ -95,7 +101,30 @@ impl Store {
         Ok(store)
     }
 
-    pub fn capture(&mut self, mut capture: Capture<'_>) -> Result<String> {
+    /// WAL readers see the last committed history while a write is indexing text.
+    pub fn reader(&self) -> Result<Self> {
+        let path = self.db.path().context("History database has no path")?;
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        db.execute_batch("PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
+        Ok(Self {
+            db,
+            blobs: self.blobs.clone(),
+            max_items: self.max_items,
+            max_bytes: self.max_bytes,
+        })
+    }
+
+    pub fn capture(&mut self, capture: Capture<'_>) -> Result<String> {
+        self.commit_capture(Self::stage(&self.blobs, self.max_bytes, capture)?)
+    }
+
+    /// The private file stays unpublished until the generation check and commit.
+    pub fn stage<'a>(
+        blobs: &Path,
+        max_bytes: u64,
+        mut capture: Capture<'a>,
+    ) -> Result<StagedCapture<'a>> {
         if matches!(
             capture.mime,
             "text/plain"
@@ -109,22 +138,10 @@ impl Store {
             supported_mime(capture.mime),
             "Unsupported clipboard MIME type"
         );
-        let temporary = self.blobs.join(format!(
-            ".incoming-{}-{}",
-            std::process::id(),
-            TEMPORARY.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = self.write_capture(&temporary, capture);
-        let _ = std::fs::remove_file(&temporary);
-        result
-    }
-
-    fn write_capture(&mut self, temporary: &Path, capture: Capture<'_>) -> Result<String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(temporary)?;
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".incoming-")
+            .tempfile_in(blobs)?;
+        let file = temporary.as_file_mut();
         let mut digest = Sha256::new();
         digest.update(capture.mime.as_bytes());
         digest.update([0]);
@@ -137,7 +154,7 @@ impl Store {
             }
             size += count as u64;
             ensure!(
-                size <= self.max_bytes,
+                size <= max_bytes,
                 "Clipboard payload exceeds the configured limit"
             );
             file.write_all(&buffer[..count])?;
@@ -145,21 +162,37 @@ impl Store {
         }
         ensure!(size > 0, "Empty clipboard payload");
         file.sync_all()?;
-        drop(file);
         let hash = format!("{:x}", digest.finalize());
-        let destination = self
-            .blobs
-            .join(format!("{hash}.{}", extension(capture.mime)));
         let text = if capture.mime.starts_with("text/") {
-            // The full value is indexed on disk; only a bounded preview is sent
-            // to frontends. Copy/paste always reads the unmodified payload file.
-            String::from_utf8_lossy(&std::fs::read(temporary)?).into_owned()
+            let bytes = std::fs::read(temporary.path())?;
+            String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
         } else {
             String::new()
         };
-        let preview: String = text.chars().take(PREVIEW_CHARS).collect();
+        let preview = text.chars().take(PREVIEW_CHARS).collect();
+        Ok(StagedCapture {
+            capture,
+            temporary,
+            hash,
+            text,
+            preview,
+        })
+    }
+
+    pub fn commit_capture(&mut self, staged: StagedCapture<'_>) -> Result<String> {
+        let StagedCapture {
+            capture,
+            temporary,
+            hash,
+            text,
+            preview,
+        } = staged;
+        let destination = self
+            .blobs
+            .join(format!("{hash}.{}", extension(capture.mime)));
         if !destination.exists() {
-            std::fs::rename(temporary, &destination)?;
+            temporary.persist(&destination)?;
             File::open(&self.blobs)?.sync_all()?;
         }
         let existing: Option<(String, i64)> = self
@@ -252,9 +285,10 @@ impl Store {
                 } else {
                     preview
                         .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
+                        .enumerate()
+                        .flat_map(|(i, word)| {
+                            (i > 0).then_some(' ').into_iter().chain(word.chars())
+                        })
                         .take(180)
                         .collect()
                 };
@@ -431,6 +465,65 @@ mod tests {
                 import_position: None,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn history_reads_during_writes_see_only_committed_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Store::open(root.path(), 3, 1024).unwrap();
+        let reader = writer.reader().unwrap();
+        let id = put(&mut writer, b"visible", false);
+        let write = writer.db.transaction().unwrap();
+        write
+            .execute("UPDATE clips SET pinned=1 WHERE id=?1", [&id])
+            .unwrap();
+        assert_eq!(reader.list("", 3, "show_pinned_only").unwrap().len(), 0);
+        assert_eq!(reader.list("visible", 3, "").unwrap().len(), 1);
+        write.commit().unwrap();
+        assert_eq!(reader.list("", 3, "show_pinned_only").unwrap().len(), 1);
+        assert!(reader.set_setting("test", "forbidden").is_err());
+    }
+
+    #[test]
+    fn abandoned_files_are_cleaned_and_duplicate_captures_survive_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Store::open(root.path(), 3, 1024).unwrap();
+        let id = put(&mut writer, b"original", false);
+        let mut source = &b"original"[..];
+        let stage = Store::stage(
+            &writer.blobs,
+            writer.max_bytes,
+            Capture {
+                mime: "text/plain",
+                reader: &mut source,
+                identifier: None,
+                pinned: false,
+                label: None,
+                import_position: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(writer.list("", 10, "").unwrap().len(), 1);
+        writer.remove(&id).unwrap();
+        assert_eq!(writer.commit_capture(stage).unwrap(), id);
+        let (_, path) = writer.payload(&id).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+        let mut source = &b"abandoned"[..];
+        let stage = Store::stage(
+            &writer.blobs,
+            writer.max_bytes,
+            Capture {
+                mime: "text/plain",
+                reader: &mut source,
+                identifier: None,
+                pinned: false,
+                label: None,
+                import_position: Some(11),
+            },
+        )
+        .unwrap();
+        drop(stage);
+        assert_eq!(std::fs::read_dir(&writer.blobs).unwrap().count(), 1);
     }
 
     #[test]
