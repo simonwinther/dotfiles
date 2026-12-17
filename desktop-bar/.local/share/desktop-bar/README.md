@@ -86,8 +86,15 @@ Up/Down to read the preview. The expand button, p or Ctrl+Space toggles the
 full-width preview. Ctrl+Tab changes All, Images and Text. Enter pastes,
 Ctrl+Enter copies, and Ctrl+Shift+Enter copies image file links. Ctrl+P pins or
 unpins, Delete removes an unpinned item, and Ctrl+R refreshes. Batch paste checks
-the destination before every item and stops if focus changes. Closing releases
-decoded images from memory.
+the destination before every item and stops if focus changes.
+
+Each visible image has one preview, shared by its row and the preview pane.
+The bar reads ordinary PNGs directly and downsamples large images a row at a
+time to fit 1440×720. Other formats and PNGs requiring orientation, animation
+or interlace handling use desktopctl. Two workers load visible images, giving
+priority to the focused entry and cached previews. Moving within the visible
+rows reuses those images. Closing releases them from memory. Original files
+are used for copy and paste.
 
 Motion's transparent layer keeps a fixed envelope at the monitor's top edge.
 The compact bar and expanded content draw into the same persistent surface, so

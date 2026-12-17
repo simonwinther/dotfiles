@@ -562,23 +562,27 @@ impl Model {
     }
     pub fn visible_images(&self) -> Vec<ImageKey> {
         if self.page == Page::Clipboard {
+            // The focused row and its preview share one unpadded image.
             let mut images = Vec::new();
-            if let Some(&index) = self.filtered.get(self.selected) {
+            let mut add = |index: usize| {
                 let image = &self.entries[index].image;
                 if !image.is_empty() {
-                    images.push((image.clone(), ImageKind::ClipboardPreview));
+                    images.push((image.clone(), ImageKind::Clipboard));
                 }
+            };
+            let focused = self.filtered.get(self.selected);
+            if let Some(&index) = focused {
+                add(index);
             }
             if !self.clipboard.preview {
-                for &index in self
+                for index in self
                     .filtered
                     .iter()
                     .skip(self.clipboard.first)
                     .take(self.clipboard.layout().rows)
                 {
-                    let image = &self.entries[index].image;
-                    if !image.is_empty() {
-                        images.push((image.clone(), ImageKind::Clipboard));
+                    if Some(index) != focused {
+                        add(*index);
                     }
                 }
             }
@@ -1239,7 +1243,6 @@ pub enum ImageKind {
     Icon,
     Wallpaper,
     Clipboard,
-    ClipboardPreview,
 }
 enum Job {
     Load(u64, String),
@@ -1377,57 +1380,28 @@ impl Service {
                             if id == current.load(Ordering::Relaxed)
                                 && revision == latest_images.load(Ordering::Relaxed) =>
                         {
-                            let requested = paths.clone();
                             if cached_generation != id {
                                 decoded_images.clear();
                                 cached_generation = id;
                             }
-                            decoded_images.retain(|path, _| requested.contains(path));
-                            let mut images = decoded_images.clone();
-                            for key in paths {
-                                let (path, kind) = &key;
-                                if id != current.load(Ordering::Relaxed)
+                            let cancelled = || {
+                                id != current.load(Ordering::Relaxed)
                                     || revision != latest_images.load(Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                if images.contains_key(&key) {
-                                    continue;
-                                }
-                                let image = if *kind != ImageKind::Icon {
-                                    match load_thumbnail(path, *kind, || {
-                                        id != current.load(Ordering::Relaxed)
-                                            || revision != latest_images.load(Ordering::Relaxed)
-                                    }) {
-                                        Ok(image) => Some(image),
-                                        Err(error) => {
-                                            if id == current.load(Ordering::Relaxed)
-                                                && revision == latest_images.load(Ordering::Relaxed)
-                                            {
-                                                eprintln!(
-                                                    "desktop-bar: preview unavailable: {error}"
-                                                );
-                                            }
-                                            None
-                                        }
-                                    }
-                                } else {
-                                    load_icon(path)
-                                };
-                                if let Some(image) = image {
-                                    let image = Arc::new(image);
-                                    decoded_images.insert(key.clone(), image.clone());
-                                    images.insert(key, image);
-                                    let _ = sender.send(Update::Shell(Reply::Images(
-                                        id,
-                                        requested.clone(),
-                                        images.clone(),
-                                        false,
-                                    )));
-                                }
+                            };
+                            let publish = |images: &Images, complete| {
+                                let _ = sender.send(Update::Shell(Reply::Images(
+                                    id,
+                                    paths.clone(),
+                                    images.clone(),
+                                    complete,
+                                )));
+                            };
+                            load_images(&paths, &mut decoded_images, cancelled, |images| {
+                                publish(images, false)
+                            });
+                            if !cancelled() {
+                                publish(&decoded_images, true);
                             }
-                            let _ = sender
-                                .send(Update::Shell(Reply::Images(id, requested, images, true)));
                         }
                         Job::Clear(id) if id == current.load(Ordering::Relaxed) => {
                             decoded_images.clear();
@@ -1547,7 +1521,12 @@ impl Service {
     }
     pub fn images(&self, model: &mut Model) {
         let paths = model.visible_images();
-        if paths == model.requested {
+        // Moving focus within the same clipboard viewport needs no new work.
+        if paths == model.requested
+            || (model.page == Page::Clipboard
+                && paths.len() == model.requested.len()
+                && paths.iter().all(|key| model.requested.contains(key)))
+        {
             return;
         }
         model.images.retain(|key, _| paths.contains(key));
@@ -1559,17 +1538,71 @@ impl Service {
             .send(Job::Images(model.generation, revision, paths));
     }
 }
+fn load_images(
+    paths: &[ImageKey],
+    images: &mut Images,
+    cancelled: impl Fn() -> bool + Sync,
+    publish: impl Fn(&Images) + Sync,
+) {
+    images.retain(|key, _| paths.contains(key));
+    let mut pending: Vec<_> = paths
+        .iter()
+        .filter(|key| !images.contains_key(*key))
+        .collect();
+    // Give the focused image a worker while the other fills in cached or small rows.
+    let parallel = pending.len() > 1 && pending[0].1 == ImageKind::Clipboard;
+    if parallel {
+        pending[1..].sort_by_cached_key(|key| crate::thumbnail::clipboard::priority(&key.0));
+    }
+    let queue = std::sync::Mutex::new(pending.into_iter());
+    let images = std::sync::Mutex::new(images);
+    let work = || {
+        while !cancelled() {
+            let Some(key) = queue.lock().unwrap().next() else {
+                break;
+            };
+            let (path, kind) = key;
+            let image = if *kind == ImageKind::Icon {
+                load_icon(path)
+            } else {
+                match load_thumbnail(path, *kind, &cancelled) {
+                    Ok(image) => Some(image),
+                    Err(error) => {
+                        if !cancelled() {
+                            eprintln!("desktop-bar: preview unavailable: {error}");
+                        }
+                        None
+                    }
+                }
+            };
+            if let Some(image) = image {
+                let mut images = images.lock().unwrap();
+                images.insert(key.clone(), Arc::new(image));
+                publish(&images);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        if parallel {
+            scope.spawn(work);
+        }
+        work();
+    });
+}
+
 fn load_thumbnail(
     path: &str,
     kind: ImageKind,
-    cancelled: impl FnMut() -> bool,
+    cancelled: impl Fn() -> bool,
 ) -> Result<tiny_skia::Pixmap, String> {
-    let mode = match kind {
-        ImageKind::Clipboard => "fit",
-        ImageKind::ClipboardPreview => "preview",
-        _ => "",
+    let (mode, image) = match kind {
+        ImageKind::Clipboard => (
+            "preview",
+            crate::thumbnail::clipboard::preview(path, &cancelled),
+        ),
+        _ => ("", crate::thumbnail::cached(path, "")),
     };
-    if let Some(image) = crate::thumbnail::cached(path, mode) {
+    if let Some(image) = image {
         return Ok(image);
     }
     let mut command = Command::new("desktopctl");
@@ -1633,6 +1666,42 @@ fn load_icon(path: &str) -> Option<tiny_skia::Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_images_publish_progress_and_reuse_visible_previews() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..3)
+            .map(|i| {
+                let path = directory.path().join(format!("{i}.png"));
+                tiny_skia::Pixmap::new(8, 4)
+                    .unwrap()
+                    .save_png(&path)
+                    .unwrap();
+                (path.to_str().unwrap().to_owned(), ImageKind::Clipboard)
+            })
+            .collect();
+        let mut images = Images::new();
+        let counts = std::sync::Mutex::new(Vec::new());
+        load_images(
+            &paths[..2],
+            &mut images,
+            || false,
+            |images| counts.lock().unwrap().push(images.len()),
+        );
+        assert_eq!(counts.into_inner().unwrap(), [1, 2]);
+        let visible = images[&paths[1]].clone();
+        load_images(&paths[1..], &mut images, || true, |_| panic!("cancelled"));
+        assert_eq!(images.len(), 1);
+        assert!(Arc::ptr_eq(&visible, &images[&paths[1]]));
+        load_images(
+            &paths[1..],
+            &mut images,
+            || false,
+            |images| assert_eq!(images.len(), 2),
+        );
+        assert!(Arc::ptr_eq(&visible, &images[&paths[1]]));
+        assert!(!images.contains_key(&paths[0]));
+    }
+
     #[test]
     fn native_slider_bursts_coalesce_after_barriers_and_preserve_generations() {
         let (sender, receiver) = mpsc::channel();

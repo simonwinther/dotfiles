@@ -393,6 +393,7 @@ dependencies = [
  "libpulse-binding",
  "memmap2",
  "nucleo-matcher",
+ "png",
  "resvg",
  "serde",
  "serde_json",

@@ -415,12 +415,7 @@ impl View<'_> {
         if !entry.image.is_empty() {
             if let Some(image) = model
                 .images
-                .get(&(entry.image.clone(), ImageKind::ClipboardPreview))
-                .or_else(|| {
-                    model
-                        .images
-                        .get(&(entry.image.clone(), ImageKind::Clipboard))
-                })
+                .get(&(entry.image.clone(), ImageKind::Clipboard))
             {
                 self.image(image, body);
             } else {

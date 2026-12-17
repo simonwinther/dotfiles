@@ -18,6 +18,7 @@ smithay-client-toolkit = { version = "0.21.1", default-features = false, feature
 calloop = { version = "0.14", features = ["signals"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 tiny-skia = "0.12"
+png = "0.18"
 resvg = { version = "0.50", default-features = false }
 ab_glyph = "0.2"
 memmap2 = "0.9"
@@ -31,8 +32,6 @@ zbus = { version = "5.13.2", default-features = false, features = ["async-io", "
 # zbus opens every bus socket on the blocking pool. Since 1.7.0 its idle
 # threads never exit and wake every 500 ms (smol-rs/blocking#83).
 blocking = "~1.6.2"
-
-[dev-dependencies]
 tempfile = "=3.27.0"
 
 [profile.release]

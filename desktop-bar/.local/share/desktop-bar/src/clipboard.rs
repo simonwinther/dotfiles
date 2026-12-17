@@ -406,19 +406,13 @@ mod tests {
         let rows = model.clipboard.layout().rows;
         model.navigate(8);
         let requests = model.visible_images();
-        assert_eq!(requests.len(), rows + 1);
-        assert_eq!(requests[0], ("8".into(), ImageKind::ClipboardPreview));
-        assert_eq!(requests[rows], ("8".into(), ImageKind::Clipboard));
+        assert_eq!(requests.len(), rows);
+        assert_eq!(requests[0], ("8".into(), ImageKind::Clipboard));
+        assert_eq!(requests.iter().filter(|(path, _)| path == "8").count(), 1);
         model.clipboard.toggle_preview();
-        assert_eq!(
-            model.visible_images(),
-            [("8".into(), ImageKind::ClipboardPreview)]
-        );
+        assert_eq!(model.visible_images(), [("8".into(), ImageKind::Clipboard)]);
         model.navigate(1);
-        assert_eq!(
-            model.visible_images(),
-            [("9".into(), ImageKind::ClipboardPreview)]
-        );
+        assert_eq!(model.visible_images(), [("9".into(), ImageKind::Clipboard)]);
         model.clipboard.category = Category::Text;
         model.filter();
         assert!(model.visible_images().is_empty());

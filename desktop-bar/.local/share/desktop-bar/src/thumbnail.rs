@@ -1,16 +1,17 @@
-//! Reads thumbnails that `desktopctl bar thumbnail` has already cached, so
-//! revisiting a gallery decodes a PNG instead of starting Python per image.
+//! Shares the bounded thumbnail cache with desktopctl.
+pub mod clipboard;
 use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
-/// Returns the cached thumbnail for `source`, or `None` when desktopctl must
-/// generate it. The key matches desktopctl's `thumbnail()` exactly.
 pub fn cached(source: &str, mode: &str) -> Option<tiny_skia::Pixmap> {
-    let target = path(source, mode)?;
-    let image = crate::assets::png(&target)?;
-    touch(&target);
+    read(&path(source, mode)?)
+}
+
+fn read(target: &Path) -> Option<tiny_skia::Pixmap> {
+    let image = crate::assets::png(target)?;
+    touch(target);
     Some(image)
 }
 
