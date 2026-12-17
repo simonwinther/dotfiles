@@ -104,6 +104,37 @@ fn label(text: &str, class: &str) -> gtk::Label {
     widget
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Keep a single active decode and replace any queued work on navigation.
+struct Latest {
+    pending: std::sync::Arc<std::sync::Mutex<Option<Job>>>,
+    wake: mpsc::SyncSender<()>,
+}
+impl Latest {
+    fn new() -> Self {
+        let pending: std::sync::Arc<std::sync::Mutex<Option<Job>>> = Default::default();
+        let jobs = pending.clone();
+        let (wake, requests) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while requests.recv().is_ok() {
+                let next = jobs.lock().unwrap().take();
+                if let Some(job) = next {
+                    job();
+                }
+            }
+        });
+        Self { pending, wake }
+    }
+    fn submit(&self, job: impl FnOnce() + Send + 'static) {
+        *self.pending.lock().unwrap() = Some(Box::new(job));
+        let _ = self.wake.try_send(());
+    }
+    fn cancel(&self) {
+        self.pending.lock().unwrap().take();
+    }
+}
+
 struct Ui {
     window: gtk::ApplicationWindow,
     search: gtk::SearchEntry,
@@ -135,6 +166,10 @@ struct Ui {
     current: Cell<Option<usize>>,
     generation: Cell<u64>,
     preview_ticket: Rc<Cell<u64>>,
+    previews: Latest,
+    thumbnails: Latest,
+    reloads: Latest,
+    reload_ticket: Cell<u64>,
     busy: Cell<bool>,
     target: String,
 }
@@ -207,9 +242,11 @@ impl Ui {
             return;
         }
         self.detail.set_text(&item.subtext);
-        self.picture.set_visible(item.image());
-        self.text_scroll.set_visible(!item.image());
-        if !item.image() {
+        let image = item.image();
+        self.picture.set_visible(image);
+        self.text_scroll.set_visible(!image);
+        if !image {
+            self.cancel_preview();
             self.preview_text
                 .set_text(&item.preview.chars().take(20000).collect::<String>());
             return;
@@ -224,7 +261,7 @@ impl Ui {
         let picture = self.picture.clone();
         let path = item.preview.clone();
         let (send, recv) = mpsc::channel();
-        std::thread::spawn(move || {
+        self.previews.submit(move || {
             let _ = send.send(Pixels::load(&path, 760, 350, None));
         });
         glib::timeout_add_local(Duration::from_millis(16), move || {
@@ -242,9 +279,16 @@ impl Ui {
         });
     }
 
+    fn cancel_preview(&self) {
+        self.preview_ticket.set(self.preview_ticket.get() + 1);
+        self.previews.cancel();
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+    }
+
     fn toggle_preview(&self) {
         if self.stack.visible_child_name().as_deref() == Some("preview") {
             self.stack.set_visible_child_name("gallery");
+            self.cancel_preview();
             self.focus_current();
         } else if let Some(index) = self.current.get() {
             self.stack.set_visible_child_name("preview");
@@ -378,28 +422,36 @@ impl Ui {
     fn reload(self: &Rc<Self>) {
         self.show_error("");
         let (send, recv) = mpsc::channel();
-        std::thread::spawn(move || {
+        let ticket = self.reload_ticket.get() + 1;
+        self.reload_ticket.set(ticket);
+        self.reloads.submit(move || {
             let _ = send.send(clipboard_picker::history().map_err(|e| format!("{e:#}")));
         });
         let ui = self.clone();
-        glib::timeout_add_local(Duration::from_millis(16), move || match recv.try_recv() {
-            Ok(Ok(items)) => {
-                ui.populate(items);
-                glib::ControlFlow::Break
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            if ticket != ui.reload_ticket.get() {
+                return glib::ControlFlow::Break;
             }
-            Ok(Err(error)) => {
-                ui.show_error(&error);
-                glib::ControlFlow::Break
-            }
-            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(_) => {
-                ui.show_error("History connection closed");
-                glib::ControlFlow::Break
+            match recv.try_recv() {
+                Ok(Ok(items)) => {
+                    ui.populate(items);
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(error)) => {
+                    ui.show_error(&error);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(_) => {
+                    ui.show_error("History connection closed");
+                    glib::ControlFlow::Break
+                }
             }
         });
     }
 
     fn populate(self: &Rc<Self>, items: Vec<Item>) {
+        self.cancel_preview();
         self.generation.set(self.generation.get() + 1);
         while let Some(child) = self.flow.first_child() {
             self.flow.remove(&child);
@@ -410,7 +462,6 @@ impl Ui {
         self.selected
             .borrow_mut()
             .retain(|id| items.iter().any(|i| &i.identifier == id));
-        *self.items.borrow_mut() = items.clone();
         self.current.set(None);
         let mut jobs = Vec::new();
         for (index, item) in items.iter().enumerate() {
@@ -516,20 +567,23 @@ impl Ui {
                 }
             });
         }
-        if !items.is_empty() {
+        let has_items = !items.is_empty();
+        *self.items.borrow_mut() = items;
+        if has_items {
             self.preview(0);
         }
         self.filter();
         self.order_labels();
         // Keep initial mapping and keyboard handling independent of image I/O.
-        let (send, recv) = mpsc::channel();
-        std::thread::spawn(move || {
+        let (send, recv) = mpsc::sync_channel(8);
+        self.thumbnails.submit(move || {
             for (index, key, path) in jobs {
                 let pixels = Pixels::load(&path, 154, 72, Some(&key));
                 if send.send((index, pixels)).is_err() {
                     break;
                 }
             }
+            thumbs::prune();
         });
         let ui = self.clone();
         let generation = self.generation.get();
@@ -587,12 +641,9 @@ impl Ui {
         } else {
             "remove"
         };
-        if let Err(error) = clipboard_picker::activate(&item, action) {
-            self.show_error(&format!("{error:#}"));
-        } else {
-            let ui = self.clone();
-            glib::timeout_add_local_once(Duration::from_millis(120), move || ui.reload());
-        }
+        self.background(false, false, move || {
+            clipboard_picker::activate(&item, action)
+        });
     }
 
     fn action(self: &Rc<Self>, action: &str) {
@@ -603,58 +654,15 @@ impl Ui {
         if items.is_empty() {
             return;
         }
-        self.show_error("");
-        if action == "paste" {
-            let payloads = match clipboard_picker::prepare_batch(&items) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.show_error(&format!("{error:#}"));
-                    return;
-                }
-            };
-            self.busy.set(true);
-            self.window.set_visible(false);
-            let target = self.target.clone();
-            let delay = self.pace.value_as_int() as u64;
-            let app = self.window.application().unwrap();
-            let mut hold = Some(app.hold());
-            let (send, recv) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = send.send(
-                    clipboard_picker::paste_batch(
-                        &mut Hyprland,
-                        &target,
-                        &payloads,
-                        Duration::from_millis(delay),
-                    )
-                    .map_err(|e| format!("{e:#}")),
-                );
-            });
-            let ui = self.clone();
-            glib::timeout_add_local(Duration::from_millis(40), move || match recv.try_recv() {
-                Ok(result) => {
-                    hold.take();
-                    if let Err(error) = result {
-                        ui.busy.set(false);
-                        ui.show_error(&error);
-                        ui.window.present();
-                    } else {
-                        app.quit();
-                    }
-                    glib::ControlFlow::Break
-                }
-                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(_) => {
-                    hold.take();
-                    ui.busy.set(false);
-                    ui.show_error("Paste worker stopped");
-                    ui.window.present();
-                    glib::ControlFlow::Break
-                }
-            });
-        } else {
-            let result = if action == "files" || (items.len() > 1 && items.iter().all(Item::image))
-            {
+        let paste = action == "paste";
+        let files = action == "files";
+        let target = self.target.clone();
+        let delay = Duration::from_millis(self.pace.value_as_int() as u64);
+        self.background(paste, true, move || {
+            if paste {
+                let payloads = clipboard_picker::prepare_batch(&items)?;
+                clipboard_picker::paste_batch(&mut Hyprland, &target, &payloads, delay)
+            } else if files || (items.len() > 1 && items.iter().all(Item::image)) {
                 clipboard_picker::export_files(&items).and_then(|p| clipboard_picker::copy(&p))
             } else if items.len() == 1 {
                 clipboard_picker::activate(&items[0], "copy")
@@ -669,14 +677,54 @@ impl Ui {
                         .into_bytes(),
                 })
             } else {
-                Err(anyhow::anyhow!("For mixed text and images, use Paste"))
-            };
-            if let Err(error) = result {
-                self.show_error(&format!("{error:#}"));
-            } else {
-                self.window.application().unwrap().quit();
+                bail!("For mixed text and images, use Paste")
             }
+        });
+    }
+
+    fn background(
+        self: &Rc<Self>,
+        hide: bool,
+        quit: bool,
+        action: impl FnOnce() -> Result<()> + Send + 'static,
+    ) {
+        if self.busy.replace(true) {
+            return;
         }
+        self.show_error("");
+        let app = self.window.application().unwrap();
+        let mut hold = Some(app.hold());
+        if hide {
+            self.window.set_visible(false);
+        }
+        let (send, recv) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(action().map_err(|error| format!("{error:#}")));
+        });
+        let ui = self.clone();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let result = match recv.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Disconnected) => Err("Clipboard worker stopped".into()),
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+            };
+            ui.busy.set(false);
+            match result {
+                Err(error) => {
+                    ui.show_error(&error);
+                    if hide {
+                        ui.window.present();
+                    }
+                }
+                Ok(()) if quit => app.quit(),
+                Ok(()) => {
+                    let ui = ui.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(120), move || ui.reload());
+                }
+            }
+            hold.take();
+            glib::ControlFlow::Break
+        });
     }
 }
 
@@ -855,6 +903,10 @@ fn build(app: &gtk::Application, opts: &Options) -> Rc<Ui> {
         current: Cell::new(None),
         generation: Cell::new(0),
         preview_ticket: Rc::new(Cell::new(0)),
+        previews: Latest::new(),
+        thumbnails: Latest::new(),
+        reloads: Latest::new(),
+        reload_ticket: Cell::new(0),
         busy: Cell::new(false),
         target: opts.target.clone(),
     });
@@ -1026,5 +1078,28 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("clipboard-picker: {error:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slow_preview_only_decodes_the_latest_pending_selection() {
+        let jobs = Latest::new();
+        let (send, results) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let first = send.clone();
+        jobs.submit(move || {
+            first.send(0).unwrap();
+            wait.recv().unwrap();
+        });
+        assert_eq!(results.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        for i in 1..=30 {
+            let send = send.clone();
+            jobs.submit(move || send.send(i).unwrap());
+        }
+        resume.send(()).unwrap();
+        assert_eq!(results.recv_timeout(Duration::from_secs(2)).unwrap(), 30);
     }
 }

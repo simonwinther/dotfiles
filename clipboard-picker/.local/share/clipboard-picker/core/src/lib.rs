@@ -3,11 +3,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -106,23 +106,32 @@ pub fn image_mime(path: &Path) -> Option<&'static str> {
     }
 }
 
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    // A full Unix listen queue can block connect before a read timeout applies.
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    socket.set_nonblocking(false)?;
+    Ok(std::os::fd::OwnedFd::from(socket).into())
+}
+
 fn socket() -> Result<UnixStream> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .context("XDG_RUNTIME_DIR is not set")?;
-    let stream = UnixStream::connect(runtime.join("desktop-search/search.sock"))
+    let stream = connect(&runtime.join("desktop-search/search.sock"))
         .or_else(|error| {
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
             ) {
-                UnixStream::connect(runtime.join("elephant/elephant.sock"))
+                connect(&runtime.join("elephant/elephant.sock"))
             } else {
                 Err(error)
             }
         })
         .context("Connect to desktop clipboard history")?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(40)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     Ok(stream)
 }
@@ -135,8 +144,42 @@ fn request(stream: &mut impl Write, kind: u8, data: &Value) -> Result<()> {
     Ok(())
 }
 
+struct ResponseReader<'a> {
+    stream: UnixStream,
+    deadline: Instant,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Read for ResponseReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if (self.cancelled)() {
+                return Err(io::Error::other("Cancelled"));
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Clipboard service timed out",
+                ));
+            }
+            match self.stream.read(buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 fn read_items(stream: &mut impl Read) -> Result<Vec<Item>> {
     let mut items = Vec::new();
+    let mut remaining = 128 * 1024 * 1024;
     loop {
         let mut header = [0; 5];
         stream
@@ -144,6 +187,11 @@ fn read_items(stream: &mut impl Read) -> Result<Vec<Item>> {
             .context("Read history response")?;
         let size = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
         ensure!(size <= 16 * 1024 * 1024, "History response exceeds 16 MiB");
+        ensure!(
+            size + header.len() <= remaining,
+            "Clipboard history exceeds 128 MiB"
+        );
+        remaining -= size + header.len();
         let mut body = vec![0; size];
         stream.read_exact(&mut body)?;
         match header[0] {
@@ -172,13 +220,23 @@ fn read_items(stream: &mut impl Read) -> Result<Vec<Item>> {
 }
 
 pub fn history() -> Result<Vec<Item>> {
+    history_cancellable(&|| false)
+}
+
+/// Bound the entire reply, including slow streams that keep returning partial frames.
+pub fn history_cancellable(cancelled: &impl Fn() -> bool) -> Result<Vec<Item>> {
+    let deadline = Instant::now() + Duration::from_secs(3);
     let mut stream = socket()?;
     request(
         &mut stream,
         0,
         &json!({"providers":["clipboard"],"query":"","maxresults":1000,"mode":"show_combined"}),
     )?;
-    read_items(&mut stream)
+    read_items(&mut BufReader::new(ResponseReader {
+        stream,
+        deadline,
+        cancelled,
+    }))
 }
 
 pub fn activate(item: &Item, action: &str) -> Result<()> {
@@ -195,6 +253,11 @@ pub fn activate(item: &Item, action: &str) -> Result<()> {
             "query":"", "arguments":""
         }),
     )?;
+    let mut stream = ResponseReader {
+        stream,
+        deadline: Instant::now() + Duration::from_secs(3),
+        cancelled: &|| false,
+    };
     let mut header = [0; 5];
     stream.read_exact(&mut header)?;
     ensure!(header[0] == 2, "Unexpected clipboard action response");
@@ -446,6 +509,34 @@ mod tests {
         );
         assert_eq!(items[1].payload().unwrap().bytes, b"a\nb <literal>");
     }
+    #[test]
+    fn history_stops_on_cancellation_and_an_overall_deadline() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let start = Instant::now();
+        let mut reader = ResponseReader {
+            stream,
+            deadline: start + Duration::from_secs(3),
+            cancelled: &|| start.elapsed() >= Duration::from_millis(25),
+        };
+        assert!(
+            read_items(&mut reader)
+                .unwrap_err()
+                .to_string()
+                .contains("history response")
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        peer.write_all(&[254, 0, 0, 0, 0]).unwrap();
+        reader.cancelled = &|| false;
+        reader.deadline = Instant::now();
+        assert_eq!(
+            reader.read(&mut [0; 5]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     #[test]
     fn corrupt_history_is_bounded_and_rejected() {
         assert!(read_items(&mut &[0, 255, 255, 255, 255][..]).is_err());
