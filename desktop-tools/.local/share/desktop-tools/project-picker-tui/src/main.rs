@@ -418,6 +418,22 @@ mod tests {
             "url":format!("https://chatgpt.com/g/g-p-{}/project", digit.repeat(32))})
     }
     #[test]
+    fn stale_success_does_not_hide_a_disconnected_sync_extension() {
+        let value = fixture(json!([project("1", "Saved course")]));
+        let cache = serde_json::from_value(value).unwrap();
+        let status = serde_json::from_value(json!({"code":"ok","at":100})).unwrap();
+        let fresh = project_picker::cache::view(Some(&cache), Some(&status), 120_100);
+        assert_eq!(fresh.notice, None);
+        let stale = project_picker::cache::view(Some(&cache), Some(&status), 120_101);
+        assert!(stale.notice.unwrap().contains("Projects out of date"));
+        assert_eq!(stale.projects[1].name, "Saved course");
+        let failure = serde_json::from_value(json!({"code":"http_401","at":200})).unwrap();
+        let failed = project_picker::cache::view(Some(&cache), Some(&failure), 120_101);
+        assert!(failed.notice.unwrap().contains("HTTP 401"));
+        let empty = project_picker::cache::view(None, None, 120_101);
+        assert!(empty.notice.unwrap().contains("No project sync yet"));
+    }
+    #[test]
     fn matching_handles_fuzzy_unicode_and_no_results() {
         assert!(score("Competitive Programming", "cpg").is_some());
         assert!(score("Øresund", "ØR").is_some());

@@ -1,13 +1,8 @@
 -- Copy / Paste
 hl.bind(
-    "SUPER + C",
-    hl.dsp.send_shortcut({ mods = "CTRL", key = "Insert", window = "activewindow" }),
-    { description = "Universal copy" }
-)
-hl.bind(
     "SUPER + V",
-    hl.dsp.send_shortcut({ mods = "SHIFT", key = "Insert", window = "activewindow" }),
-    { description = "Universal paste" }
+    hl.dsp.exec_cmd("ssh-paste-image"),
+    { description = "Paste clipboard image into an SSH session" }
 )
 hl.bind(
     "SUPER + X",

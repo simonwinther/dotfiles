@@ -44,3 +44,9 @@ hl.config({
 })
 hl.curve("mybezier", { type = "bezier", points = { { 0.05, 0.9 }, { 0.1, 1.05 } } })
 hl.animation({ leaf = "workspaces", enabled = true, speed = 6, bezier = "mybezier", style = "slidefade" })
+
+hl.layer_rule({
+    match = { namespace = "^notifications$" },
+    name = "notification-slide",
+    animation = "slide right",
+})

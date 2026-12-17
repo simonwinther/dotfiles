@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod history;
 pub mod index;
 mod pdf_passages;
 mod pdf_preview;
@@ -152,7 +153,9 @@ impl Options {
             match arg.to_str() {
                 Some("--root") => {
                     i += 1;
-                    options.root = PathBuf::from(args.get(i).ok_or("--root requires a directory")?);
+                    // Absolute roots keep `--root .` readable and share one index scope.
+                    options.root =
+                        std::path::absolute(args.get(i).ok_or("--root requires a directory")?)?;
                 }
                 Some("--all") => options.all = true,
                 Some("--pdf") => options.pdf = true,
@@ -783,6 +786,13 @@ pub fn pick(options: &Options) -> Result<()> {
     match selection.action {
         tui::SelectionAction::Copy => copy_selection(&paths, false),
         tui::SelectionAction::Path => copy_selection(&paths, true),
+        tui::SelectionAction::Trash => trash_files(&paths),
+        tui::SelectionAction::OpenDirectory => {
+            for directory in containing_directories(&paths) {
+                detached(Command::new("xdg-open").arg(directory)).spawn()?;
+            }
+            Ok(())
+        }
         tui::SelectionAction::Drag => {
             detached(Command::new(drag_binary()?).args(paths)).spawn()?;
             Ok(())
@@ -803,6 +813,41 @@ pub fn pick(options: &Options) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn trash_command(paths: &[PathBuf]) -> Command {
+    let mut command = Command::new("gio");
+    command
+        .arg("trash")
+        .arg("--")
+        .args(paths)
+        .stdin(Stdio::null());
+    command
+}
+
+fn trash_files(paths: &[PathBuf]) -> Result<()> {
+    let result = trash_command(paths).output()?;
+    if !result.status.success() {
+        return Err(format!(
+            "Could not move all selected files to Trash: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        )
+        .into());
+    }
+    if let Err(error) = index::remove(paths) {
+        eprintln!("Files moved to Trash; could not update the picker cache: {error}");
+    }
+    Ok(())
+}
+
+fn containing_directories(paths: &[PathBuf]) -> Vec<&Path> {
+    let mut directories = Vec::new();
+    for directory in paths.iter().filter_map(|path| path.parent()) {
+        if !directories.contains(&directory) {
+            directories.push(directory);
+        }
+    }
+    directories
 }
 
 fn shell_quote(value: &OsStr) -> OsString {
@@ -951,6 +996,8 @@ fn terminal_request(options: &Options, executable: &Path) -> Command {
         "XDG_CACHE_HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "FILE_PICKER_HISTORY",
         "PATH",
         "NO_COLOR",
         "CLICOLOR",
@@ -1149,12 +1196,58 @@ In the all-files view, Tab marks files and Enter copies them for pasting.
 Use / to edit, Esc for normal mode, j/k to move and Enter to open the PDF.
 Esc in normal mode goes back one level.
 FILE_PICKER_INDEX overrides the SQLite cache path.
+Space l opens the history of earlier sessions; Space . repeats the latest one.
+FILE_PICKER_HISTORY overrides the history log path; an empty value disables it.
 Without an action, open the Ratatui picker in the current terminal.
 ";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_preserves_literal_paths_and_keeps_recoverable_contents() {
+        let temporary = tempfile::tempdir().unwrap();
+        let data = temporary.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let path = temporary.path().join("ø quoted ' file\n.pdf");
+        std::fs::write(&path, "recoverable fixture").unwrap();
+        let result = trash_command(std::slice::from_ref(&path))
+            .env("XDG_DATA_HOME", &data)
+            .env("HOME", temporary.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!path.exists());
+        let trashed: Vec<_> = std::fs::read_dir(data.join("Trash/files"))
+            .unwrap()
+            .collect();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(trashed[0].as_ref().unwrap().path()).unwrap(),
+            "recoverable fixture"
+        );
+    }
+
+    #[test]
+    fn containing_directories_preserve_paths_and_open_each_folder_once() {
+        let paths = [
+            PathBuf::from("/tmp/ø quoted ' folder\n/first.pdf"),
+            PathBuf::from("/tmp/other/second.pdf"),
+            PathBuf::from("/tmp/ø quoted ' folder\n/third.pdf"),
+        ];
+        assert_eq!(
+            containing_directories(&paths),
+            [
+                Path::new("/tmp/ø quoted ' folder\n"),
+                Path::new("/tmp/other"),
+            ]
+        );
+    }
 
     #[test]
     fn terminal_ipc_preserves_argument_boundaries_and_uses_a_shared_host() {

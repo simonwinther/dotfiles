@@ -1,10 +1,14 @@
 //! Disposable Ratatui picker. Scanning and fuzzy matching never run on the UI thread.
+mod confirm;
+mod folder;
+mod help;
 mod input;
 mod leader;
 mod pdf;
+mod trails;
 
 use crate::{
-    Options, Result, SortOrder, appearance_colors, executable_path, home, scan_args,
+    Options, Result, SortOrder, appearance_colors, executable_path, history, home, scan_args,
     terminate_with_parent,
 };
 use crossterm::{
@@ -47,6 +51,8 @@ pub(super) enum SelectionAction {
     Path,
     Drag,
     Open,
+    OpenDirectory,
+    Trash,
     OpenPdf(Option<u32>),
 }
 
@@ -59,6 +65,8 @@ pub(super) struct Selection {
 enum PickerExit {
     Closed,
     SearchPdfContents(String),
+    ChooseFolder,
+    History(trails::Request),
 }
 
 #[derive(Clone, Copy)]
@@ -294,6 +302,8 @@ fn labels(count: usize) -> Vec<String> {
 
 struct Picker {
     pdf_parent: Option<Box<Picker>>,
+    /// The wider list to restore when Esc leaves a folder scope.
+    folder_parent: Option<Box<Picker>>,
     initial: Options,
     options: Options,
     matcher: Nucleo<File>,
@@ -311,6 +321,8 @@ struct Picker {
     offset: usize,
     rows: usize,
     marked: Vec<PathBuf>,
+    /// A replayed trail's file, selected once a snapshot contains it.
+    focus: Option<PathBuf>,
     jump: Option<Jump>,
     menu: Option<(PathBuf, usize)>,
     pending: Option<Choice>,
@@ -318,6 +330,7 @@ struct Picker {
     palette: Palette,
     mode: Mode,
     reveal: leader::Reveal,
+    help: help::Help,
 }
 
 #[derive(Clone, Copy)]
@@ -352,6 +365,7 @@ impl Picker {
     fn new(options: &Options) -> Self {
         Self {
             pdf_parent: None,
+            folder_parent: None,
             initial: options.clone(),
             options: options.clone(),
             matcher: matcher(),
@@ -374,6 +388,7 @@ impl Picker {
             offset: 0,
             rows: 1,
             marked: Vec::new(),
+            focus: None,
             jump: None,
             menu: None,
             pending: None,
@@ -385,6 +400,7 @@ impl Picker {
                 Mode::Insert
             },
             reveal: leader::Reveal::default(),
+            help: help::Help::default(),
         }
     }
 
@@ -392,7 +408,62 @@ impl Picker {
         if self.options.pdf {
             Some(leader::View::PdfFiles)
         } else {
-            self.pdf_parent.as_ref().map(|_| leader::View::AllFiles)
+            self.browsing_all_files().then_some(leader::View::AllFiles)
+        }
+    }
+
+    /// The all-files view opened from the PDF list, possibly inside a folder scope.
+    fn browsing_all_files(&self) -> bool {
+        self.pdf_parent.is_some()
+            || self
+                .folder_parent
+                .as_ref()
+                .is_some_and(|parent| parent.browsing_all_files())
+    }
+
+    fn unit(&self) -> &'static str {
+        if self.options.pdf { "PDFs" } else { "files" }
+    }
+
+    /// Folders that contain listed files, with the selected file's folder first.
+    fn folders(&self) -> Vec<folder::Folder> {
+        let snapshot = self.matcher.snapshot();
+        let current = self.current_path();
+        folder::folders(
+            &self.options.root,
+            (0..snapshot.item_count())
+                .filter_map(|i| snapshot.get_item(i).map(|item| item.data.path.as_path())),
+            current.as_deref().and_then(Path::parent),
+        )
+    }
+
+    /// Narrow this view to `folder`; Esc restores the current list exactly.
+    fn enter_folder(&mut self, folder: PathBuf) -> Result<()> {
+        if folder == self.options.root {
+            return Ok(());
+        }
+        let options = Options {
+            root: folder,
+            action: crate::Action::Pick,
+            ..self.options.clone()
+        };
+        let scan = Scan::start(&options)?;
+        // PDFs open in normal mode for Space actions; file search starts typing.
+        let mut scoped = Self::new(&options);
+        scoped.follow(scan);
+        self.scan = None;
+        let parent = std::mem::replace(self, scoped);
+        self.folder_parent = Some(Box::new(parent));
+        Ok(())
+    }
+
+    fn enter_selected_folder(&mut self) -> Result<()> {
+        match self.current_path().as_deref().and_then(Path::parent) {
+            Some(folder) => self.enter_folder(folder.to_owned()),
+            None => {
+                self.error = Some("Select a file to search its folder".into());
+                Ok(())
+            }
         }
     }
 
@@ -410,6 +481,74 @@ impl Picker {
         let pdf = std::mem::replace(self, files);
         self.pdf_parent = Some(Box::new(pdf));
         Ok(())
+    }
+
+    /// The views and folders from the first list to this one, as Esc would retrace them.
+    fn steps(&self) -> Vec<history::Step> {
+        let mut chain = vec![self];
+        while let Some(parent) = chain
+            .last()
+            .and_then(|p| p.folder_parent.as_deref().or(p.pdf_parent.as_deref()))
+        {
+            chain.push(parent);
+        }
+        chain
+            .iter()
+            .rev()
+            .map(|picker| history::Step {
+                view: if picker.options.pdf {
+                    history::View::Pdfs
+                } else {
+                    history::View::Files
+                },
+                root: picker.options.root.clone(),
+                all: picker.options.all,
+                query: picker.query.clone(),
+            })
+            .collect()
+    }
+
+    /// Rebuild a trail's lists so Esc retraces it. Returns the content query
+    /// to search when the trail ended in PDF content search.
+    fn replay(&mut self, replay: trails::Replay) -> Result<Option<String>> {
+        let mut steps = replay.steps;
+        let contents = match steps.last() {
+            Some(step) if step.view == history::View::Contents => steps.pop().map(|s| s.query),
+            _ => None,
+        };
+        let mut top: Option<Picker> = None;
+        for step in steps {
+            let options = Options {
+                root: step.root,
+                all: step.all,
+                pdf: step.view == history::View::Pdfs,
+                recent: false,
+                action: crate::Action::Pick,
+                ..self.options.clone()
+            };
+            let mut next = Self::new(&options);
+            if replay.exact {
+                next.insert(&step.query);
+            }
+            if let Some(parent) = top.take() {
+                if parent.options.pdf && !options.pdf {
+                    next.pdf_parent = Some(Box::new(parent));
+                } else {
+                    next.folder_parent = Some(Box::new(parent));
+                }
+            }
+            top = Some(next);
+        }
+        let Some(mut top) = top else {
+            return Ok(contents);
+        };
+        if !replay.exact {
+            top.mode = Mode::Insert;
+        }
+        top.focus = replay.focus.filter(|_| contents.is_none());
+        top.follow(Scan::start(&top.options)?);
+        *self = top;
+        Ok(contents)
     }
 
     fn refresh_scope(&mut self, root: PathBuf, all: bool) -> Result<()> {
@@ -493,19 +632,23 @@ impl Picker {
         // The top row follows the newest match, so files changed since the
         // cached snapshot appear under the cursor. A moved cursor, or a queued
         // action, keeps the file the user actually saw.
-        let selected = if self.selected == 0 && self.pending.is_none() {
+        let selected = if self.focus.is_some() {
+            self.focus.clone()
+        } else if self.selected == 0 && self.pending.is_none() {
             None
         } else {
             self.current_path()
         };
         let snapshot = next.snapshot();
-        self.selected = selected
-            .and_then(|path| {
-                snapshot
-                    .matched_items(..)
-                    .position(|item| item.data.path == path)
-            })
-            .unwrap_or(0);
+        let position = selected.and_then(|path| {
+            snapshot
+                .matched_items(..)
+                .position(|item| item.data.path == path)
+        });
+        self.selected = position.unwrap_or(0);
+        if position.is_some() || self.replacement_complete {
+            self.focus = None;
+        }
         if !self.marked.is_empty() {
             let present: std::collections::HashSet<_> = (0..snapshot.item_count())
                 .filter_map(|i| snapshot.get_item(i).map(|item| &item.data.path))
@@ -537,6 +680,7 @@ impl Picker {
         }
         self.selected = 0;
         self.offset = 0;
+        self.focus = None;
         self.pending = None;
         self.error = None;
     }
@@ -555,6 +699,7 @@ impl Picker {
     }
 
     fn move_by(&mut self, delta: isize) {
+        self.focus = None;
         self.selected = self
             .selected
             .saturating_add_signed(delta)
@@ -614,6 +759,12 @@ impl Picker {
             return Ok(Some(PickerExit::Closed));
         }
         let view = self.filename_view();
+        if self.help.key(
+            key,
+            view.is_some() && self.mode == Mode::Normal && self.jump.is_none(),
+        ) {
+            return Ok(None);
+        }
         if let Some(view) = view
             && self.mode == Mode::Leader
         {
@@ -623,6 +774,8 @@ impl Picker {
                     return Ok(Some(PickerExit::SearchPdfContents(self.query.clone())));
                 }
                 Some(leader::Action::BrowseAll) => self.browse_all_files()?,
+                Some(leader::Action::ChooseFolder) => return Ok(Some(PickerExit::ChooseFolder)),
+                Some(leader::Action::SelectedFolder) => self.enter_selected_folder()?,
                 Some(leader::Action::Select(action)) => self.pending = Some(Choice::Action(action)),
                 Some(leader::Action::Refresh) => {
                     self.refresh_scope(self.initial.root.clone(), self.initial.all)?
@@ -634,6 +787,12 @@ impl Picker {
                     self.refresh_scope(PathBuf::from("/"), true)?
                 }
                 Some(leader::Action::Sort) => self.toggle_sort()?,
+                Some(leader::Action::History) => {
+                    return Ok(Some(PickerExit::History(trails::Request::Browse)));
+                }
+                Some(leader::Action::RepeatLast) => {
+                    return Ok(Some(PickerExit::History(trails::Request::RepeatLast)));
+                }
                 None => {}
             }
             return Ok(None);
@@ -650,8 +809,8 @@ impl Picker {
             key
         };
         if key.code == KeyCode::Esc {
-            if let Some(pdf) = self.pdf_parent.take() {
-                *self = *pdf;
+            if let Some(previous) = self.folder_parent.take().or_else(|| self.pdf_parent.take()) {
+                *self = *previous;
                 if let Err(error) = self.refresh() {
                     self.error = Some(error.to_string());
                 }
@@ -694,6 +853,7 @@ impl Picker {
                     {
                         self.selected = self.offset + index;
                         self.jump = None;
+                        self.mode = Mode::Normal;
                     } else if !jump
                         .labels
                         .iter()
@@ -797,26 +957,36 @@ impl Picker {
         .areas(main);
         let title = if self.options.pdf {
             "Find a PDF"
-        } else if self.pdf_parent.is_some() {
+        } else if self.browsing_all_files() {
             "Browse all files"
         } else if self.options.recent {
             "Recent files"
         } else {
             "Find a file"
         };
-        frame.render_widget(
-            Paragraph::new(title).style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
-            heading,
-        );
+        let mut heading_line = vec![Span::styled(
+            title,
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )];
+        if self.folder_parent.is_some() {
+            heading_line.push(Span::styled(
+                format!(" in {}", display_path(&self.options.root)),
+                Style::default().fg(p.accent),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(heading_line)), heading);
+        if view.is_some() && self.mode == Mode::Normal {
+            help::badge(frame, heading, p);
+        }
         let snapshot = self.matcher.snapshot();
         let count = snapshot.matched_item_count() as usize;
-        let unit = if self.options.pdf { "PDFs" } else { "files" };
+        let unit = self.unit();
         input::QueryBar {
             text: &self.query,
             cursor: self.cursor,
             mode: view.map(|_| self.mode),
             count: format!("{count} / {} {unit}", snapshot.item_count()),
-            focused: self.jump.is_none() && self.menu.is_none(),
+            focused: !self.help.open && self.jump.is_none() && self.menu.is_none(),
         }
         .draw(frame, search, p);
         let rows = files.height.max(1) as usize;
@@ -950,7 +1120,7 @@ impl Picker {
                     "Space actions   / filter filenames   j/k move   Enter open PDF   Esc close\ngg/G first/last   Ctrl+D/U half page"
                 }
             }
-        } else if self.pdf_parent.is_some() {
+        } else if self.browsing_all_files() {
             match self.mode {
                 Mode::Insert => {
                     "Type to find files   Tab mark   Enter copy files   Esc normal mode"
@@ -962,6 +1132,13 @@ impl Picker {
             }
         } else {
             "Enter copy   Ctrl+O open   Ctrl+G drag   Ctrl+Y path   Tab select\nAlt+S jump   Ctrl+D/U half page   Ctrl+T sort   Ctrl+R refresh\nCtrl+A all files   Ctrl+S whole PC   Esc close"
+        };
+        let hints = if self.folder_parent.is_some() {
+            hints
+                .replace("Esc close", "Esc leave folder")
+                .replace("Esc back to PDFs", "Esc leave folder")
+        } else {
+            hints.to_owned()
         };
         frame.render_widget(
             Paragraph::new(hints).style(Style::default().fg(p.muted)),
@@ -1001,6 +1178,206 @@ impl Picker {
                 &mut state,
             );
         }
+        if let Some(view) = view {
+            self.help.draw(frame, view, p);
+        }
+    }
+}
+
+fn outcome(selection: &Selection) -> history::Outcome {
+    let (action, page) = match selection.action {
+        SelectionAction::Copy => (history::Action::Copy, None),
+        SelectionAction::Path => (history::Action::Path, None),
+        SelectionAction::Drag => (history::Action::Drag, None),
+        SelectionAction::Open => (history::Action::Open, None),
+        SelectionAction::OpenDirectory => (history::Action::OpenDirectory, None),
+        SelectionAction::Trash => (history::Action::Trash, None),
+        SelectionAction::OpenPdf(page) => (history::Action::OpenPdf, page),
+    };
+    history::Outcome {
+        action,
+        paths: selection.paths.clone(),
+        page,
+    }
+}
+
+/// The trail this session took, when it started from the PDF list and either
+/// chose something or went somewhere beyond the first list.
+fn session_trail(
+    picker: &Picker,
+    contents: Option<&str>,
+    selection: Option<&Selection>,
+) -> Option<history::Trail> {
+    let mut steps = picker.steps();
+    if steps.first()?.view != history::View::Pdfs {
+        return None;
+    }
+    if let Some(query) = contents {
+        steps.push(history::Step {
+            view: history::View::Contents,
+            root: picker.options.root.clone(),
+            all: picker.options.all,
+            query: query.to_owned(),
+        });
+    }
+    if selection.is_none() && steps.len() < 2 && steps.iter().all(|s| s.query.is_empty()) {
+        return None;
+    }
+    Some(history::Trail {
+        at: history::now(),
+        steps,
+        outcome: selection.map(outcome),
+    })
+}
+
+/// How long a query must stay unchanged before it counts as a search.
+const SEARCH_SETTLE: Duration = Duration::from_millis(900);
+
+/// Saves this session's trail as soon as it reaches a new place, each query
+/// once typing pauses, and the final choice, so a window closed from outside
+/// still leaves its route and searches behind. History is a convenience:
+/// failing to save never blocks the chosen action.
+struct Recorder {
+    path: Option<PathBuf>,
+    session: String,
+    saved: Option<history::Trail>,
+    typing: Option<(history::Trail, std::time::Instant)>,
+}
+
+fn same_place(a: &history::Step, b: &history::Step) -> bool {
+    a.view == b.view && a.root == b.root
+}
+
+/// Whether `next` clears a query that `saved` searched for.
+fn dropped_search(saved: &history::Trail, next: &history::Trail) -> bool {
+    saved
+        .steps
+        .iter()
+        .zip(&next.steps)
+        .any(|(a, b)| same_place(a, b) && !a.query.is_empty() && b.query.is_empty())
+}
+
+/// Whether `next` replaces a query `saved` searched for instead of refining
+/// it. The earlier search then stays in history as its own trail.
+fn starts_new_search(saved: &history::Trail, next: &history::Trail) -> bool {
+    dropped_search(saved, next)
+        || saved.steps.iter().zip(&next.steps).any(|(a, b)| {
+            same_place(a, b)
+                && !a.query.is_empty()
+                && !a.query.starts_with(&b.query)
+                && !b.query.starts_with(&a.query)
+        })
+}
+
+impl Recorder {
+    fn new() -> Self {
+        Self {
+            path: history::default_path(),
+            session: history::new_session(),
+            saved: None,
+            typing: None,
+        }
+    }
+
+    /// Whether `trail` only backs out of the route already saved.
+    fn retreats(&self, trail: &history::Trail) -> bool {
+        self.saved.as_ref().is_some_and(|saved| {
+            let (saved, route) = (saved.route(), trail.route());
+            route.len() < saved.len() && saved.starts_with(&route)
+        })
+    }
+
+    /// Called continuously: new places save at once, queries once they settle.
+    fn observe(&mut self, picker: &Picker, contents: Option<&str>) {
+        let Some(trail) = session_trail(picker, contents, None) else {
+            self.typing = None;
+            return;
+        };
+        let saved = self.saved.as_ref();
+        let unchanged = saved.is_some_and(|s| s.steps == trail.steps);
+        let new_place = trail.route().len() > 1 && saved.is_none_or(|s| s.route() != trail.route());
+        // A cleared query is not a search; wait for the next one.
+        let cleared = saved.is_some_and(|s| dropped_search(s, &trail));
+        if unchanged || cleared || self.retreats(&trail) {
+            self.typing = None;
+        } else if new_place {
+            self.write(trail);
+        } else {
+            match &self.typing {
+                Some((typed, since)) if typed.steps == trail.steps => {
+                    if since.elapsed() >= SEARCH_SETTLE {
+                        self.write(trail);
+                    }
+                }
+                _ => self.typing = Some((trail, std::time::Instant::now())),
+            }
+        }
+    }
+
+    /// Saves the final queries and choice. Closing after Esc or clearing a
+    /// query keeps what was already saved.
+    fn finish(&mut self, picker: &Picker, contents: Option<&str>, selection: Option<&Selection>) {
+        let Some(trail) = session_trail(picker, contents, selection) else {
+            return;
+        };
+        let cleared = self
+            .saved
+            .as_ref()
+            .is_some_and(|s| dropped_search(s, &trail));
+        if selection.is_some() || !(cleared || self.retreats(&trail)) {
+            self.write(trail);
+        }
+    }
+
+    fn write(&mut self, trail: history::Trail) {
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| starts_new_search(saved, &trail))
+        {
+            self.session = history::new_session();
+        }
+        if let Some(path) = &self.path {
+            let _ = history::save(path, &self.session, &trail);
+        }
+        self.saved = Some(trail);
+        self.typing = None;
+    }
+}
+
+/// Opens the history view or picks the latest trail, then replays the choice.
+/// Returns whether a trail was replayed and the content query it ended in.
+fn open_history(
+    terminal: &mut ratatui::DefaultTerminal,
+    picker: &mut Picker,
+    recorder: &Recorder,
+    request: trails::Request,
+) -> Result<Option<Option<String>>> {
+    let Some(path) = &recorder.path else {
+        picker.error = Some("History is turned off (FILE_PICKER_HISTORY is empty)".into());
+        return Ok(None);
+    };
+    let replay = match request {
+        trails::Request::Browse => {
+            trails::choose(terminal, path, &recorder.session, picker.palette)?
+        }
+        trails::Request::RepeatLast => match history::load_except(path, &recorder.session).last() {
+            Some(trail) => Some(trails::Replay::exact(trail)),
+            None => {
+                picker.error = Some("No history yet".into());
+                None
+            }
+        },
+    };
+    let Some(replay) = replay else {
+        return Ok(None);
+    };
+    match picker.replay(replay) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) => {
+            picker.error = Some(error.to_string());
+            Ok(None)
+        }
     }
 }
 
@@ -1021,16 +1398,63 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
         let _paste = PasteMode;
         let mut redraw = true;
         let mut content_query = initial_content.map(str::to_owned);
+        let mut recorder = Recorder::new();
         loop {
             if let Some(query) = content_query.take() {
-                match pdf::pick(terminal, &picker.options, query, picker.palette) {
-                    Ok(pdf::Exit::Back) => picker.mode = Mode::Normal,
-                    Ok(pdf::Exit::Closed) => return Ok(None),
-                    Ok(pdf::Exit::Selected(selection)) => return Ok(Some(selection)),
+                let mut observe = |query: &str| recorder.observe(&picker, Some(query));
+                let result = pdf::pick(
+                    terminal,
+                    &picker.options,
+                    query,
+                    picker.palette,
+                    &mut observe,
+                );
+                match result {
+                    Ok((pdf::Exit::Back, _)) => picker.mode = Mode::Normal,
+                    Ok((pdf::Exit::History(request), query)) => {
+                        content_query =
+                            match open_history(terminal, &mut picker, &recorder, request)? {
+                                Some(replayed) => replayed,
+                                // Nothing replayed: resume the same content search.
+                                None => Some(query),
+                            };
+                        redraw = true;
+                        continue;
+                    }
+                    Ok((pdf::Exit::Scope(target, query), _)) => {
+                        let folder = match target {
+                            pdf::ScopeTarget::Folder(folder) => Some(folder),
+                            pdf::ScopeTarget::Choose => folder::choose(
+                                terminal,
+                                picker.folders(),
+                                &picker.options.root,
+                                picker.unit(),
+                                picker.palette,
+                            )?,
+                        };
+                        if let Some(folder) = folder
+                            && let Err(error) = picker.enter_folder(folder)
+                        {
+                            picker.error = Some(error.to_string());
+                        }
+                        // Resume the same content query in the chosen scope.
+                        content_query = Some(query);
+                        redraw = true;
+                        continue;
+                    }
+                    Ok((pdf::Exit::Closed, query)) => {
+                        recorder.finish(&picker, Some(&query), None);
+                        return Ok(None);
+                    }
+                    Ok((pdf::Exit::Selected(selection), query)) => {
+                        recorder.finish(&picker, Some(&query), Some(&selection));
+                        return Ok(Some(selection));
+                    }
                     Err(error) => picker.error = Some(error.to_string()),
                 }
                 redraw = true;
             }
+            recorder.observe(&picker, None);
             if let Some(scan) = &mut picker.scan {
                 match scan.poll() {
                     Ok((updates, finished)) => {
@@ -1062,7 +1486,8 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
             } else {
                 true
             };
-            if !running
+            if !picker.help.open
+                && !running
                 && picker.selection_ready()
                 && let Some(choice) = picker.pending.take()
             {
@@ -1079,6 +1504,13 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                         redraw = true;
                         continue;
                     }
+                    if selection.action == SelectionAction::Trash
+                        && !confirm::run(terminal, &selection.paths, picker.palette)?
+                    {
+                        redraw = true;
+                        continue;
+                    }
+                    recorder.finish(&picker, None, Some(&selection));
                     return Ok(Some(selection));
                 }
             }
@@ -1100,11 +1532,34 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
             match event::read()? {
                 Event::Key(key) => match picker.key(key)? {
                     Some(PickerExit::SearchPdfContents(query)) => content_query = Some(query),
-                    Some(PickerExit::Closed) => return Ok(None),
+                    Some(PickerExit::ChooseFolder) => {
+                        let folders = picker.folders();
+                        if let Some(folder) = folder::choose(
+                            terminal,
+                            folders,
+                            &picker.options.root,
+                            picker.unit(),
+                            picker.palette,
+                        )? {
+                            picker.enter_folder(folder)?;
+                        }
+                    }
+                    Some(PickerExit::History(request)) => {
+                        if let Some(contents) =
+                            open_history(terminal, &mut picker, &recorder, request)?
+                        {
+                            content_query = contents;
+                        }
+                    }
+                    Some(PickerExit::Closed) => {
+                        recorder.finish(&picker, None, None);
+                        return Ok(None);
+                    }
                     None => {}
                 },
                 Event::Paste(text)
-                    if picker.jump.is_none()
+                    if !picker.help.open
+                        && picker.jump.is_none()
                         && picker.menu.is_none()
                         && (picker.filename_view().is_none() || picker.mode == Mode::Insert) =>
                 {
@@ -1186,6 +1641,228 @@ mod tests {
     }
 
     #[test]
+    fn folder_scope_narrows_to_the_selected_pdf_folder_and_escape_restores_the_list() {
+        let names = [
+            PathBuf::from("/n/ml/lectures/week2.pdf"),
+            PathBuf::from("/n/os/slides.pdf"),
+            PathBuf::from("/n/ml/lectures/week1.pdf"),
+        ];
+        let mut picker = fixture(&names);
+        picker.options.pdf = true;
+        picker.options.root = PathBuf::from("/n");
+        picker.scope = (picker.options.root.clone(), false, true, false);
+        picker.mode = Mode::Normal;
+        picker.selected = 1;
+        let folders: Vec<_> = picker
+            .folders()
+            .into_iter()
+            .map(|folder| (folder.path, folder.files))
+            .collect();
+        assert_eq!(
+            folders,
+            [
+                (PathBuf::from("/n/os"), 1),
+                (PathBuf::from("/n/ml/lectures"), 2),
+                (PathBuf::from("/n/ml"), 2),
+            ]
+        );
+
+        let press = |picker: &mut Picker, code| {
+            picker.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap()
+        };
+        press(&mut picker, KeyCode::Char(' '));
+        assert!(matches!(
+            press(&mut picker, KeyCode::Char('f')),
+            Some(PickerExit::ChooseFolder)
+        ));
+        press(&mut picker, KeyCode::Char(' '));
+        assert!(press(&mut picker, KeyCode::Char('p')).is_none());
+        assert_eq!(picker.options.root, Path::new("/n/os"));
+        assert_eq!(picker.initial.root, Path::new("/n/os"));
+        assert!(picker.options.pdf && picker.mode == Mode::Normal);
+        assert_eq!(
+            picker.filename_view().map(|view| view.bindings()[0].0),
+            Some('s')
+        );
+
+        assert!(press(&mut picker, KeyCode::Esc).is_none());
+        assert_eq!(picker.options.root, Path::new("/n"));
+        assert_eq!(picker.current_path(), Some(names[1].clone()));
+        assert!(picker.folder_parent.is_none());
+        assert!(matches!(
+            press(&mut picker, KeyCode::Esc),
+            Some(PickerExit::Closed)
+        ));
+    }
+
+    #[test]
+    fn folder_scope_inside_all_files_keeps_the_all_files_view() {
+        let mut picker = fixture(&["/n/docs/notes.txt".into()]);
+        picker.options.root = PathBuf::from("/n");
+        picker.pdf_parent = Some(Box::new(fixture(&[])));
+        picker.enter_selected_folder().unwrap();
+        assert_eq!(picker.options.root, Path::new("/n/docs"));
+        assert!(picker.browsing_all_files());
+        assert!(picker.mode == Mode::Insert);
+        assert!(matches!(
+            picker.filename_view(),
+            Some(leader::View::AllFiles)
+        ));
+    }
+
+    #[test]
+    fn session_trails_replay_into_the_same_folders_queries_and_file() {
+        let week = PathBuf::from("/n/ml/week3.pdf");
+        let mut picker = fixture(&["/n/os/slides.pdf".into(), week.clone()]);
+        picker.options.pdf = true;
+        picker.options.root = PathBuf::from("/n");
+        picker.insert("week");
+        picker.enter_folder(PathBuf::from("/n/ml")).unwrap();
+        picker.insert("wk3");
+        let selection = Selection {
+            paths: vec![week.clone()],
+            action: SelectionAction::OpenPdf(None),
+        };
+        assert!(
+            session_trail(&fixture(&[]), None, None).is_none(),
+            "only PDF-picker sessions are recorded"
+        );
+        let trail = session_trail(&picker, None, Some(&selection)).unwrap();
+        assert_eq!(
+            trail
+                .steps
+                .iter()
+                .map(|s| (s.root.to_str().unwrap(), s.query.as_str()))
+                .collect::<Vec<_>>(),
+            [("/n", "week"), ("/n/ml", "wk3")]
+        );
+        let with_contents = session_trail(&picker, Some("loss"), None).unwrap();
+        assert_eq!(with_contents.steps[2].view, history::View::Contents);
+
+        let mut replayed = Picker::new(&Options::parse([]).unwrap());
+        assert_eq!(
+            replayed.replay(trails::Replay::exact(&trail)).unwrap(),
+            None
+        );
+        assert_eq!(replayed.options.root, Path::new("/n/ml"));
+        assert!(replayed.options.pdf && replayed.mode == Mode::Normal);
+        assert_eq!((replayed.query.as_str(), replayed.cursor), ("wk3", 3));
+        assert_eq!(replayed.focus, Some(week.clone()));
+        let found = matcher();
+        found.injector().push(
+            File {
+                path: week.clone(),
+                display: display_path(&week),
+            },
+            |file, columns| columns[0] = file.display.as_str().into(),
+        );
+        replayed.receive(Update::Snapshot(Box::new(found), true));
+        let start = Instant::now();
+        while !replayed.replace_if_ready() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(replayed.current_path(), Some(week));
+        assert!(replayed.focus.is_none());
+        replayed
+            .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(replayed.options.root, Path::new("/n"));
+        assert_eq!(replayed.query, "week");
+
+        let route = trails::Replay::route(with_contents.route());
+        let mut routed = Picker::new(&Options::parse([]).unwrap());
+        assert_eq!(routed.replay(route).unwrap(), Some(String::new()));
+        assert!(routed.query.is_empty() && routed.mode == Mode::Insert);
+        assert!(routed.focus.is_none());
+    }
+
+    #[test]
+    fn recorder_saves_each_new_place_and_keeps_the_deeper_trail_after_esc() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut recorder = Recorder {
+            path: Some(directory.path().join("history.jsonl")),
+            session: "test".into(),
+            saved: None,
+            typing: None,
+        };
+        let saved = |recorder: &Recorder| {
+            history::load_except(recorder.path.as_ref().unwrap(), "other")
+                .into_iter()
+                .map(|t| t.steps.len())
+                .collect::<Vec<_>>()
+        };
+        let mut picker = fixture(&["/n/ml/a.pdf".into()]);
+        picker.options.pdf = true;
+        picker.options.root = PathBuf::from("/n");
+        recorder.observe(&picker, None);
+        assert_eq!(
+            saved(&recorder),
+            [] as [usize; 0],
+            "the first list alone is no trail"
+        );
+        picker.enter_folder(PathBuf::from("/n/ml")).unwrap();
+        recorder.observe(&picker, None);
+        assert_eq!(saved(&recorder), [2]);
+        recorder.observe(&picker, Some("loss"));
+        assert_eq!(saved(&recorder), [3], "one session, one trail");
+        picker
+            .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        recorder.observe(&picker, None);
+        recorder.finish(&picker, None, None);
+        assert_eq!(saved(&recorder), [3]);
+        assert!(
+            history::load_except(recorder.path.as_ref().unwrap(), "test").is_empty(),
+            "the history view hides the session that opened it"
+        );
+    }
+
+    #[test]
+    fn recorder_saves_settled_searches_and_keeps_each_distinct_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let mut recorder = Recorder {
+            path: Some(path.clone()),
+            session: "test".into(),
+            saved: None,
+            typing: None,
+        };
+        let settle = |recorder: &mut Recorder, picker: &Picker| {
+            recorder.observe(picker, Some(&picker.query));
+            if let Some((_, since)) = &mut recorder.typing {
+                *since -= SEARCH_SETTLE;
+            }
+            recorder.observe(picker, Some(&picker.query));
+        };
+        let queries = || -> Vec<String> {
+            history::load_except(&path, "other")
+                .into_iter()
+                .map(|t| t.steps.last().unwrap().query.clone())
+                .collect()
+        };
+        let mut picker = fixture(&[]);
+        picker.options.pdf = true;
+        picker.options.root = PathBuf::from("/n");
+        recorder.observe(&picker, Some(""));
+        assert_eq!(queries(), [""], "entering content search is a new place");
+        picker.query = "lamb".into();
+        recorder.observe(&picker, Some(&picker.query));
+        assert_eq!(queries(), [""], "typing waits for a pause");
+        settle(&mut recorder, &picker);
+        picker.query = "lambert law".into();
+        settle(&mut recorder, &picker);
+        assert_eq!(queries(), ["lambert law"], "refining replaces the search");
+        picker.query = "specular".into();
+        settle(&mut recorder, &picker);
+        assert_eq!(queries(), ["lambert law", "specular"]);
+        picker.query.clear();
+        settle(&mut recorder, &picker);
+        recorder.finish(&picker, Some(""), None);
+        assert_eq!(queries(), ["lambert law", "specular"]);
+    }
+
+    #[test]
     fn content_search_carries_query_without_waiting_for_filename_results() {
         let mut picker = Picker::new(&Options::parse([]).unwrap());
         picker.options.pdf = true;
@@ -1243,6 +1920,52 @@ mod tests {
             assert_eq!(picker.cursor, 1);
             assert!(picker.mode == Mode::Insert);
         }
+    }
+
+    #[test]
+    fn help_preserves_insert_queries_and_blocks_actions_until_dismissed() {
+        let mut picker = fixture(&["/tmp/a?.pdf".into()]);
+        picker.options.pdf = true;
+        let press = |picker: &mut Picker, code| {
+            picker.key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap()
+        };
+        press(&mut picker, KeyCode::Char('?'));
+        assert_eq!(picker.query, "?");
+        assert!(!picker.help.open);
+        press(&mut picker, KeyCode::Esc);
+        press(&mut picker, KeyCode::Char('?'));
+        assert!(picker.help.open);
+        press(&mut picker, KeyCode::Enter);
+        assert!(picker.pending.is_none());
+        assert_eq!(picker.query, "?");
+        press(&mut picker, KeyCode::Esc);
+        assert!(!picker.help.open);
+        assert!(picker.mode == Mode::Normal);
+    }
+
+    #[test]
+    fn completed_jump_from_insert_mode_accepts_a_leader_action_immediately() {
+        let mut picker = fixture(&["/tmp/a.pdf".into(), "/tmp/b.pdf".into()]);
+        picker.pdf_parent = Some(Box::new(fixture(&[])));
+        picker.rows = 2;
+        picker
+            .key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT))
+            .unwrap();
+        picker
+            .key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT))
+            .unwrap();
+        assert_eq!(picker.selected, 1);
+        assert!(picker.mode == Mode::Normal);
+        assert!(picker.query.is_empty());
+        for code in [' ', 'd'] {
+            picker
+                .key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert!(matches!(
+            picker.pending,
+            Some(Choice::Action(SelectionAction::OpenDirectory))
+        ));
     }
 
     #[test]

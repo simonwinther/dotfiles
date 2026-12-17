@@ -22,39 +22,72 @@ pub(super) enum View {
 pub(super) enum Action {
     Contents,
     BrowseAll,
+    ChooseFolder,
+    SelectedFolder,
     Select(SelectionAction),
     IncludeHidden,
     WholeComputer,
     Refresh,
     Sort,
+    History,
+    RepeatLast,
 }
 
-type Binding = (char, &'static str, Action);
+pub(super) type Binding = (char, &'static str, Action);
 
 impl View {
-    fn bindings(self) -> &'static [Binding] {
+    pub(super) fn bindings(self) -> &'static [Binding] {
         use Action::*;
         match self {
             Self::PdfFiles => &[
                 ('s', "Search contents", Contents),
+                ('f', "Choose folder…", ChooseFolder),
+                ('p', "PDF's folder", SelectedFolder),
                 ('a', "Browse all files", BrowseAll),
                 ('c', "Copy PDF", Select(SelectionAction::Copy)),
                 ('y', "Copy path", Select(SelectionAction::Path)),
+                ('x', "Delete files…", Select(SelectionAction::Trash)),
+                (
+                    'd',
+                    "Open directory",
+                    Select(SelectionAction::OpenDirectory),
+                ),
                 ('r', "Refresh", Refresh),
                 ('t', "Change sort", Sort),
+                ('l', "History…", History),
+                ('.', "Repeat last", RepeatLast),
             ],
             Self::Contents => &[
+                ('f', "Choose folder…", ChooseFolder),
+                ('p', "PDF's folder", SelectedFolder),
                 ('c', "Copy PDF", Select(SelectionAction::Copy)),
                 ('y', "Copy path", Select(SelectionAction::Path)),
+                ('x', "Delete files…", Select(SelectionAction::Trash)),
+                (
+                    'd',
+                    "Open directory",
+                    Select(SelectionAction::OpenDirectory),
+                ),
+                ('l', "History…", History),
+                ('.', "Repeat last", RepeatLast),
             ],
             Self::AllFiles => &[
+                ('f', "Choose folder…", ChooseFolder),
+                ('p', "File's folder", SelectedFolder),
                 ('o', "Open selection", Select(SelectionAction::Open)),
                 ('g', "Drag selection", Select(SelectionAction::Drag)),
                 ('y', "Copy path", Select(SelectionAction::Path)),
+                ('x', "Delete files…", Select(SelectionAction::Trash)),
+                (
+                    'd',
+                    "Open directory",
+                    Select(SelectionAction::OpenDirectory),
+                ),
                 ('r', "Refresh scope", Refresh),
                 ('t', "Change sort", Sort),
-                ('h', "Include hidden files", IncludeHidden),
+                ('h', "Include hidden", IncludeHidden),
                 ('w', "Search whole PC", WholeComputer),
+                ('l', "History…", History),
             ],
         }
     }
@@ -308,11 +341,32 @@ mod tests {
             Some(Action::Contents)
         );
         for view in [View::PdfFiles, View::Contents] {
-            for key in ['f', '/', 'o', 'q'] {
+            for key in ['/', 'o', 'q'] {
                 assert_eq!(action(view, KeyCode::Char(key)), None);
             }
         }
+        for view in [View::PdfFiles, View::Contents, View::AllFiles] {
+            assert_eq!(action(view, KeyCode::Char('f')), Some(Action::ChooseFolder));
+            assert_eq!(
+                action(view, KeyCode::Char('p')),
+                Some(Action::SelectedFolder)
+            );
+            assert_eq!(
+                action(view, KeyCode::Char('d')),
+                Some(Action::Select(SelectionAction::OpenDirectory))
+            );
+            assert_eq!(
+                action(view, KeyCode::Char('x')),
+                Some(Action::Select(SelectionAction::Trash))
+            );
+        }
         assert_eq!(action(View::Contents, KeyCode::Char('r')), None);
+        for view in [View::PdfFiles, View::Contents, View::AllFiles] {
+            assert_eq!(action(view, KeyCode::Char('l')), Some(Action::History));
+        }
+        for view in [View::PdfFiles, View::Contents] {
+            assert_eq!(action(view, KeyCode::Char('.')), Some(Action::RepeatLast));
+        }
         assert_eq!(
             action(View::PdfFiles, KeyCode::Char('a')),
             Some(Action::BrowseAll)
@@ -396,7 +450,7 @@ mod tests {
         let bounds = Rect::new(0, 0, 24, 20);
         let footer = footer_layout(bounds, 2, Some(View::AllFiles));
         let menu = footer.menu.unwrap();
-        assert_eq!(menu.height, 7);
+        assert_eq!(menu.height, View::AllFiles.bindings().len() as u16);
         assert_eq!(footer.main.bottom(), footer.separator.y);
         assert_eq!(footer.separator.bottom(), menu.y);
     }

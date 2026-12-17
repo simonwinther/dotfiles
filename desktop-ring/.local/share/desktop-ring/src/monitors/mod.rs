@@ -1,6 +1,7 @@
 mod identity;
 pub mod ipc;
 mod layout;
+pub mod wallpaper;
 pub use identity::{Identity, setup_key, usable_serial};
 pub use layout::*;
 use serde::{Deserialize, Serialize};

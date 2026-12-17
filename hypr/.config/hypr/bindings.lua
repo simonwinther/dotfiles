@@ -88,6 +88,12 @@ hl.bind(
 -- =============================================================================
 
 hl.bind(
+	"SUPER + ALT + M",
+	hl.dsp.exec_cmd("desktopctl audio mic-mute"),
+	{ description = "Toggle microphone mute", locked = true }
+)
+
+hl.bind(
 	"SUPER + SHIFT + M",
 	hl.dsp.exec_cmd("desktopctl launch focus spotify"),
 	{ description = "Music" }

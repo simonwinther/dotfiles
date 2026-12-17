@@ -236,12 +236,21 @@ pub fn view(cache: Option<&Cache>, status: Option<&Status>, now: u64) -> View {
             result.last_synced = format!(
                 "{} · Last synced {}",
                 clean(&context.snapshot.workspace_name),
-                synced.with_timezone(&Local).format("%H:%M:%S")
+                synced.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
             );
         }
     }
     result.notice =
         status.and_then(|status| status.notice(context.map_or(0, |c| c.synced_at), now));
+    if result.notice.is_none() {
+        result.notice = match context {
+            None => Some("No project sync yet · Check Project Picker Sync in Chromium".into()),
+            Some(context) if now.saturating_sub(context.synced_at) > 120_000 => {
+                Some("Projects out of date · Check Project Picker Sync in Chromium".into())
+            }
+            _ => None,
+        };
+    }
     result
 }
 
