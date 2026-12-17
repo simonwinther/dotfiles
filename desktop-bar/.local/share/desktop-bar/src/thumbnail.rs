@@ -5,6 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub fn is_cached(source: &str, mode: &str) -> bool {
+    path(source, mode).is_some_and(|target| target.is_file())
+}
+
 pub fn cached(source: &str, mode: &str) -> Option<tiny_skia::Pixmap> {
     read(&path(source, mode)?)
 }

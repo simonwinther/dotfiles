@@ -609,12 +609,12 @@ fn load_icon(path: &Path) -> Option<tiny_skia::Pixmap> {
     if std::fs::metadata(path).ok()?.len() > 2 * 1024 * 1024 {
         return None;
     }
+    let bytes = crate::assets::read(path)?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
     if path.extension().is_some_and(|extension| extension == "svg") {
-        let tree = resvg::usvg::Tree::from_data(
-            &std::fs::read(path).ok()?,
-            &resvg::usvg::Options::default(),
-        )
-        .ok()?;
+        let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
         // Rasterize once on the tray worker, retaining only a small bitmap.
         // A square canvas preserves non-square icons' aspect ratios in the bar.
         let size = tree.size();
@@ -627,8 +627,13 @@ fn load_icon(path: &Path) -> Option<tiny_skia::Pixmap> {
         resvg::render(&tree, transform, &mut p.as_mut());
         return Some(p);
     }
-    let p = tiny_skia::Pixmap::load_png(path).ok()?;
-    (p.width() <= 512 && p.height() <= 512).then_some(p)
+    let dimensions = bytes.get(16..24)?;
+    let width = u32::from_be_bytes(dimensions[..4].try_into().ok()?);
+    let height = u32::from_be_bytes(dimensions[4..].try_into().ok()?);
+    if width > 512 || height > 512 {
+        return None;
+    }
+    crate::assets::decode_png(&bytes)
 }
 
 fn lookup_icon(name: &str, theme_path: &str) -> Option<tiny_skia::Pixmap> {

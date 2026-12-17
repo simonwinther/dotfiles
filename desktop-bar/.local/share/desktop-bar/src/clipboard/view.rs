@@ -168,27 +168,53 @@ fn wrap(
     lines
 }
 
-fn preview_lines(entry: &Entry, layout: &Layout, text: &mut Text, scale: f32) -> Vec<String> {
-    let Some(item) = &entry.clipboard else {
-        return vec![];
-    };
-    if !entry.image.is_empty() {
-        return vec![];
-    }
-    let value = &item.preview;
-    let end = value
-        .char_indices()
-        .nth(super::SEARCH_CHARACTERS)
-        .map_or(value.len(), |(offset, _)| offset);
-    wrap(&value[..end], layout.body().w * scale, usize::MAX, |c| {
-        text.advance(c, PREVIEW_SIZE * scale)
-    })
+/// Retain only the current layout. Closing the panel drops the cached text.
+#[derive(Clone, Debug, Default)]
+pub(super) struct WrappedPreview {
+    value: String,
+    font: String,
+    width: f32,
+    scale: f32,
+    lines: Vec<String>,
 }
 
 impl State {
+    fn preview_lines(
+        &self,
+        entry: &Entry,
+        layout: &Layout,
+        text: &mut Text,
+        scale: f32,
+    ) -> std::cell::Ref<'_, [String]> {
+        let value = entry
+            .clipboard
+            .as_ref()
+            .filter(|_| entry.image.is_empty())
+            .map_or("", |item| item.preview.as_str());
+        let value = super::bounded_preview(value);
+        let width = layout.body().w * scale;
+        let mut cached = self.wrapped.borrow_mut();
+        if cached.scale != scale
+            || cached.width != width
+            || cached.font != text.family()
+            || cached.value != value
+        {
+            *cached = WrappedPreview {
+                value: value.into(),
+                font: text.family().into(),
+                width,
+                scale,
+                lines: wrap(value, width, usize::MAX, text.measure(PREVIEW_SIZE * scale)),
+            };
+        }
+        drop(cached);
+        std::cell::Ref::map(self.wrapped.borrow(), |preview| preview.lines.as_slice())
+    }
+
     pub fn scroll_preview(&mut self, entry: &Entry, steps: i32, text: &mut Text, scale: f32) {
         let layout = self.layout();
-        let max = preview_lines(entry, &layout, text, scale)
+        let max = self
+            .preview_lines(entry, &layout, text, scale)
             .len()
             .saturating_sub(layout.lines());
         self.scroll = self.scroll.saturating_add_signed(steps as isize).min(max);
@@ -428,7 +454,7 @@ impl View<'_> {
             }
             return;
         }
-        let lines = preview_lines(entry, layout, self.text, s);
+        let lines = model.clipboard.preview_lines(entry, layout, self.text, s);
         let visible = layout.lines();
         let max = lines.len().saturating_sub(visible);
         let first = model.clipboard.scroll.min(max);

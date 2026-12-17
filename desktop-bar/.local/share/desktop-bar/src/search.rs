@@ -280,11 +280,7 @@ fn search_text<'a>(entry: &Entry, buffer: &'a mut String) -> &'a str {
     buffer.push(' ');
     match &entry.clipboard {
         Some(item) if entry.keywords.is_empty() && entry.image.is_empty() => {
-            buffer.extend(
-                item.preview
-                    .chars()
-                    .take(crate::clipboard::SEARCH_CHARACTERS),
-            );
+            buffer.push_str(crate::clipboard::bounded_preview(&item.preview));
         }
         _ => buffer.push_str(&entry.keywords),
     }
@@ -292,10 +288,20 @@ fn search_text<'a>(entry: &Entry, buffer: &'a mut String) -> &'a str {
 }
 
 pub fn ranked(entries: &[Entry], query: &str) -> Vec<usize> {
+    rank_matching(entries, query, |_| true, || false)
+}
+pub fn rank_matching(
+    entries: &[Entry],
+    query: &str,
+    accepts: impl Fn(&Entry) -> bool,
+    cancelled: impl Fn() -> bool,
+) -> Vec<usize> {
     let mut buffer = String::new();
     let mut scored: Vec<_> = entries
         .iter()
         .enumerate()
+        .take_while(|_| !cancelled())
+        .filter(|(_, entry)| accepts(entry))
         .filter_map(|(index, entry)| {
             let title = crate::fuzzy::score(query, &entry.name, false).map(|score| score + 1000);
             let detail = || crate::fuzzy::score(query, search_text(entry, &mut buffer), false);
@@ -523,7 +529,7 @@ pub fn keep_open(provider: &str, action: &str) -> bool {
 
 enum Task {
     Query(Request),
-    Filter(String, Vec<Entry>, bool),
+    Filter(String, Arc<Vec<Entry>>, bool),
 }
 struct Job {
     generation: u64,
@@ -575,7 +581,10 @@ impl Service {
                             Reply::Search(job.generation, job.revision, query(&request, &cancelled))
                         }
                         Task::Filter(query, entries, web_fallback) => {
-                            let matches = ranked(&entries, &query);
+                            let matches = rank_matching(&entries, &query, |_| true, cancelled);
+                            if cancelled() {
+                                continue;
+                            }
                             if matches.is_empty() && web_fallback {
                                 Reply::Search(
                                     job.generation,
@@ -615,21 +624,22 @@ impl Service {
         &self,
         generation: u64,
         query: &str,
-        entries: &[Entry],
+        entries: &Arc<Vec<Entry>>,
         web_fallback: bool,
     ) -> u64 {
         let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         *self.pending.0.lock().unwrap() = Some(Job {
             generation,
             revision,
-            task: Task::Filter(query.into(), entries.to_vec(), web_fallback),
+            task: Task::Filter(query.into(), entries.clone(), web_fallback),
         });
         self.pending.1.notify_one();
         revision
     }
-    pub fn cancel(&self) {
-        self.revision.fetch_add(1, Ordering::Relaxed);
+    pub fn cancel(&self) -> u64 {
+        let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         *self.pending.0.lock().unwrap() = None;
+        revision
     }
 }
 

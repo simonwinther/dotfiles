@@ -10,7 +10,7 @@ use tiny_skia::Pixmap;
 
 /// Prefer already cached previews, then small screenshots over large photos.
 pub fn priority(source: &str) -> (bool, u64) {
-    let cached = super::path(source, "preview").is_some_and(|path| path.is_file());
+    let cached = super::is_cached(source, "preview");
     (!cached, fs::metadata(source).map_or(u64::MAX, |m| m.len()))
 }
 

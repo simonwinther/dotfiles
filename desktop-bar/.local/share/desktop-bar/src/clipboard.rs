@@ -22,6 +22,7 @@ pub struct State {
     pub scroll: usize,
     pub selected: Vec<String>,
     pub target: String,
+    wrapped: std::cell::RefCell<view::WrappedPreview>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -34,6 +35,7 @@ impl Default for State {
             scroll: 0,
             selected: vec![],
             target: String::new(),
+            wrapped: Default::default(),
         }
     }
 }
@@ -99,10 +101,30 @@ impl State {
 /// the item instead of storing a copy in the entry.
 pub const SEARCH_CHARACTERS: usize = 20000;
 
-pub fn entries() -> Result<Vec<Entry>, String> {
-    // The history daemon normally runs; start it only when it cannot answer.
-    clipboard_history::history()
-        .or_else(|_| {
+pub fn bounded_preview(value: &str) -> &str {
+    if value.len() <= SEARCH_CHARACTERS {
+        return value;
+    }
+    let end = value
+        .char_indices()
+        .nth(SEARCH_CHARACTERS)
+        .map_or(value.len(), |(offset, _)| offset);
+    &value[..end]
+}
+
+pub fn entries(cancelled: impl Fn() -> bool) -> Result<Vec<Entry>, String> {
+    clipboard_history::history_cancellable(&cancelled)
+        .or_else(|error| {
+            // A connected but slow service does not need starting again.
+            let offline = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                )
+            });
+            if !offline || cancelled() {
+                return Err(error);
+            }
             let _ = crate::process::output(
                 std::process::Command::new("systemctl").args([
                     "--user",
@@ -111,9 +133,12 @@ pub fn entries() -> Result<Vec<Entry>, String> {
                 ]),
                 Duration::from_secs(3),
                 4096,
-                || false,
+                &cancelled,
             );
-            clipboard_history::history()
+            if cancelled() {
+                return Err(error);
+            }
+            clipboard_history::history_cancellable(&cancelled)
         })
         .map(|items| {
             items
@@ -171,7 +196,7 @@ pub fn key(model: &mut crate::shell::Model, symbol: Keysym, ctrl: bool, shift: b
         .filtered
         .get(model.selected)
         .and_then(|&index| model.entries.get(index));
-    let item = focused.and_then(|entry| entry.clipboard.clone());
+    let item = focused.and_then(|entry| entry.clipboard.as_ref());
     match symbol {
         Keysym::Escape if model.clipboard.preview => model.clipboard.toggle_preview(),
         Keysym::Escape if model.clipboard.searching => model.clipboard.searching = false,
@@ -230,13 +255,13 @@ pub fn key(model: &mut crate::shell::Model, symbol: Keysym, ctrl: bool, shift: b
         }
         Keysym::p if ctrl => {
             if let Some(item) = item {
-                return Input::Action(Action::Pin(item));
+                return Input::Action(Action::Pin(item.clone()));
             }
         }
         Keysym::p if !model.clipboard.searching => model.clipboard.toggle_preview(),
         Keysym::Delete if !model.clipboard.searching => {
             if let Some(item) = item {
-                return Input::Action(Action::Remove(item));
+                return Input::Action(Action::Remove(item.clone()));
             }
         }
         Keysym::i if ctrl => {
@@ -299,13 +324,13 @@ pub fn execute(action: Action) -> Result<Option<Vec<Entry>>, String> {
             Action::Pin(item) => {
                 clipboard_history::activate(&item, if item.pinned() { "unpin" } else { "pin" })?;
                 std::thread::sleep(Duration::from_millis(40));
-                return entries().map(Some).map_err(anyhow::Error::msg);
+                return entries(|| false).map(Some).map_err(anyhow::Error::msg);
             }
             Action::Remove(item) => {
                 anyhow::ensure!(!item.pinned(), "Unpin this item before removing it");
                 clipboard_history::activate(&item, "remove")?;
                 std::thread::sleep(Duration::from_millis(40));
-                return entries().map(Some).map_err(anyhow::Error::msg);
+                return entries(|| false).map(Some).map_err(anyhow::Error::msg);
             }
         }
         Ok(None)
@@ -323,18 +348,20 @@ mod tests {
 
     fn model() -> Model {
         let mut model = Model::new(Page::Clipboard, 1, &Theme::default());
-        model.entries = (0..12)
-            .map(|index| Entry {
-                id: index.to_string(),
-                name: format!("Text {index}"),
-                clipboard: Some(Item {
-                    identifier: index.to_string(),
-                    preview: format!("Text {index}"),
+        model.entries = std::sync::Arc::new(
+            (0..12)
+                .map(|index| Entry {
+                    id: index.to_string(),
+                    name: format!("Text {index}"),
+                    clipboard: Some(Item {
+                        identifier: index.to_string(),
+                        preview: format!("Text {index}"),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .collect();
+                })
+                .collect(),
+        );
         model.clipboard.target = "0x123".into();
         model.filter();
         model
@@ -400,7 +427,7 @@ mod tests {
     fn image_requests_follow_the_viewport_and_the_focused_item() {
         use crate::shell::ImageKind;
         let mut model = model();
-        for entry in &mut model.entries {
+        for entry in model.entries_mut() {
             entry.image = entry.id.clone();
         }
         let rows = model.clipboard.layout().rows;

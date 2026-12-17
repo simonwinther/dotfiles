@@ -12,7 +12,7 @@ use std::{
 
 #[derive(Default)]
 struct State {
-    entries: Option<(Instant, Vec<Entry>)>,
+    entries: Option<(Instant, Arc<Vec<Entry>>)>,
     requested: Option<u64>,
     loading: bool,
 }
@@ -74,7 +74,7 @@ impl Catalog {
             .name("bar-applications".into())
             .spawn(move || {
                 while receiver.recv().is_ok() {
-                    let result = load();
+                    let result = load().map(Arc::new);
                     let requested = {
                         let mut state = shared.lock().unwrap();
                         if let Ok(entries) = &result {
@@ -116,7 +116,7 @@ impl Catalog {
             }
         }
     }
-    pub fn cached(&self) -> Option<Vec<Entry>> {
+    pub fn cached(&self) -> Option<Arc<Vec<Entry>>> {
         self.state
             .lock()
             .unwrap()

@@ -1,4 +1,5 @@
 //! Searchable providers share one surface, focus owner and animated geometry.
+mod images;
 use crate::{
     anim::Spring,
     draw,
@@ -170,7 +171,7 @@ pub struct Model {
     pub page: Page,
     pub provider: String,
     pub generation: u64,
-    pub entries: Vec<Entry>,
+    pub entries: Arc<Vec<Entry>>,
     pub query: String,
     pub search_focused: bool,
     pub title: String,
@@ -322,7 +323,7 @@ impl Model {
             page,
             provider: page.provider().into(),
             generation,
-            entries,
+            entries: Arc::new(entries),
             query: String::new(),
             search_focused: !page.has_list_search(),
             title: page.name().into(),
@@ -373,6 +374,9 @@ impl Model {
             Page::Styles => (600, 210),
         }
     }
+    pub fn entries_mut(&mut self) -> &mut Vec<Entry> {
+        Arc::make_mut(&mut self.entries)
+    }
     pub fn sync_media(&mut self, data: &Data) {
         self.media_visible =
             self.page == Page::Controls && crate::now_playing::visible(&data.media);
@@ -389,6 +393,18 @@ impl Model {
             .unwrap_or(0);
         self.cursor.snap(self.selected as f32);
     }
+    pub fn large_clipboard_query(&self) -> bool {
+        self.page == Page::Clipboard
+            && !self.query.is_empty()
+            && (self.entries.len() > 100
+                || self
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.clipboard.as_ref())
+                    .map(|item| item.preview.len())
+                    .sum::<usize>()
+                    > 256 * 1024)
+    }
     pub fn filter(&mut self) {
         if !self.remote
             && !self.query.is_empty()
@@ -400,46 +416,37 @@ impl Model {
             self.cursor.snap(0.0);
             return;
         }
-        self.filtered = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                if self.provider == "menu/main"
-                    && self.query.is_empty()
-                    && entry.category == "launcher"
-                {
-                    return false;
-                }
-                if self.page == Page::Clipboard && !self.clipboard.accepts(entry) {
-                    return false;
-                }
-                if self.page == Page::Audio
-                    && entry.category
-                        != [
-                            "playback",
-                            "recording",
-                            "outputs",
-                            "inputs",
-                            "configuration",
-                        ][self.section]
-                {
-                    return false;
-                }
-                if self.page == Page::Reminder || self.remote {
-                    return true;
-                }
-                true
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if !self.remote && !self.query.is_empty() && self.page != Page::Reminder {
-            let order = crate::search::ranked(&self.entries, &self.query);
-            self.filtered = order
-                .into_iter()
-                .filter(|index| self.filtered.contains(index))
-                .collect();
-        }
+        let accepts = |entry: &Entry| {
+            if self.provider == "menu/main" && self.query.is_empty() && entry.category == "launcher"
+            {
+                return false;
+            }
+            if self.page == Page::Clipboard && !self.clipboard.accepts(entry) {
+                return false;
+            }
+            if self.page == Page::Audio
+                && entry.category
+                    != [
+                        "playback",
+                        "recording",
+                        "outputs",
+                        "inputs",
+                        "configuration",
+                    ][self.section]
+            {
+                return false;
+            }
+            true
+        };
+        self.filtered = if !self.remote && !self.query.is_empty() && self.page != Page::Reminder {
+            crate::search::rank_matching(&self.entries, &self.query, accepts, || false)
+        } else {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| accepts(entry).then_some(i))
+                .collect()
+        };
         self.selected = 0;
         self.cursor.snap(0.0);
         if self.page == Page::Clipboard {
@@ -510,13 +517,13 @@ impl Model {
         let (message, warning) =
             if switches_default {
                 for item in self
-                    .entries
+                    .entries_mut()
                     .iter_mut()
                     .filter(|item| item.category == category)
                 {
                     item.selected = false;
                 }
-                self.entries[index].selected = true;
+                self.entries_mut()[index].selected = true;
                 let kind = if category == "outputs" {
                     "Output"
                 } else {
@@ -525,15 +532,15 @@ impl Model {
                 (format!("{kind} switched to {name}"), false)
             } else if category == "configuration" {
                 let card = entry.command.get(3).cloned();
-                for item in self.entries.iter_mut().filter(|item| {
+                for item in self.entries_mut().iter_mut().filter(|item| {
                     item.category == category && item.command.get(3) == card.as_ref()
                 }) {
                     item.selected = false;
                 }
-                self.entries[index].selected = true;
+                self.entries_mut()[index].selected = true;
                 (format!("Profile set to {name}"), false)
             } else if entry.level.is_some() {
-                let entry = &mut self.entries[index];
+                let entry = &mut self.entries_mut()[index];
                 entry.muted = !entry.muted;
                 if let Some(target) = entry.command.get_mut(4) {
                     *target = (!entry.muted).to_string();
@@ -1229,7 +1236,7 @@ fn entry_icon(entry: &Entry) -> &'static str {
 }
 
 pub enum Reply {
-    Catalog(u64, Result<Vec<Entry>, String>),
+    Catalog(u64, Result<Arc<Vec<Entry>>, String>),
     Search(u64, u64, Result<Vec<Entry>, String>),
     Filtered(u64, u64, Vec<usize>),
     Images(u64, Vec<ImageKey>, Images, bool),
@@ -1246,7 +1253,6 @@ pub enum ImageKind {
 }
 enum Job {
     Load(u64, String),
-    Images(u64, u64, Vec<ImageKey>),
     Clear(u64),
 }
 fn run_native_actions(
@@ -1272,13 +1278,20 @@ pub struct Service {
     search: crate::search::Service,
     jobs: mpsc::Sender<Job>,
     generation: Arc<AtomicU64>,
-    image_request: Arc<AtomicU64>,
+    image_loader: images::Loader,
     actions: mpsc::Sender<(u64, crate::clipboard::Action)>,
     native_actions: mpsc::Sender<(u64, Vec<String>)>,
+    device_actions: mpsc::Sender<(u64, Vec<String>)>,
 }
 impl Service {
     pub fn native_action(&self, arguments: Vec<String>, id: u64) {
-        let _ = self.native_actions.send((id, arguments));
+        // Pairing can wait for a user prompt for two minutes. Keep it and
+        // its idle/disconnect barrier separate from unrelated controls.
+        let queue = match arguments.first().map(String::as_str) {
+            Some("wifi" | "bluetooth" | "idle") => &self.device_actions,
+            _ => &self.native_actions,
+        };
+        let _ = queue.send((id, arguments));
     }
     pub fn refresh(&self, model: &mut Model) {
         if model.page == Page::Search || (model.page == Page::Apps && !model.query.is_empty()) {
@@ -1295,39 +1308,43 @@ impl Service {
         let generation = Arc::new(AtomicU64::new(0));
         let search = crate::search::Service::start(sender.clone(), generation.clone());
         let current = generation.clone();
-        let image_request = Arc::new(AtomicU64::new(0));
-        let latest_images = image_request.clone();
-        let (native_actions, native_jobs) = mpsc::channel::<(u64, Vec<String>)>();
-        let native_sender = sender.clone();
-        std::thread::Builder::new()
-            .name("bar-desktop-actions".into())
-            .spawn(move || {
-                let mut desktop = crate::desktop::Service::new(native_sender.clone());
-                run_native_actions(native_jobs, |id, arguments| {
-                    let result = if arguments
-                        .first()
-                        .is_some_and(|value| value == "search-activate")
-                    {
-                        crate::search::activate(&arguments[1..])
-                    } else {
-                        desktop.execute(&arguments)
-                    };
-                    if arguments == ["idle"] {
-                        return true;
-                    }
-                    if result.is_ok()
-                        && arguments
-                            .get(1)
-                            .is_some_and(|operation| operation.ends_with("-volume"))
-                    {
-                        return true;
-                    }
-                    native_sender
-                        .send(Update::Shell(Reply::NativeAction(id, result)))
-                        .is_ok()
-                });
-            })
-            .expect("desktop action worker");
+        let image_loader = images::Loader::start(sender.clone());
+        let action_queue = |name: &str| {
+            let (tx, native_jobs) = mpsc::channel::<(u64, Vec<String>)>();
+            let native_sender = sender.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let mut desktop = crate::desktop::Service::new(native_sender.clone());
+                    run_native_actions(native_jobs, |id, arguments| {
+                        let result = if arguments
+                            .first()
+                            .is_some_and(|value| value == "search-activate")
+                        {
+                            crate::search::activate(&arguments[1..])
+                        } else {
+                            desktop.execute(&arguments)
+                        };
+                        if arguments == ["idle"] {
+                            return true;
+                        }
+                        if result.is_ok()
+                            && arguments
+                                .get(1)
+                                .is_some_and(|operation| operation.ends_with("-volume"))
+                        {
+                            return true;
+                        }
+                        native_sender
+                            .send(Update::Shell(Reply::NativeAction(id, result)))
+                            .is_ok()
+                    });
+                })
+                .expect("desktop action worker");
+            tx
+        };
+        let native_actions = action_queue("bar-desktop-actions");
+        let device_actions = action_queue("bar-device-actions");
         let (actions, action_jobs) = mpsc::channel();
         let action_sender = sender.clone();
         std::thread::Builder::new()
@@ -1347,13 +1364,11 @@ impl Service {
         std::thread::Builder::new()
             .name("bar-catalog".into())
             .spawn(move || {
-                let mut cached_generation = 0;
-                let mut decoded_images = Images::new();
                 while let Ok(job) = receiver.recv() {
                     match job {
                         Job::Load(id, provider) if id == current.load(Ordering::Relaxed) => {
                             let result: Result<Vec<Entry>, String> = if provider == "clipboard" {
-                                crate::clipboard::entries()
+                                crate::clipboard::entries(|| id != current.load(Ordering::Relaxed))
                             } else if let Some(result) = crate::desktop::load(&provider, || {
                                 id != current.load(Ordering::Relaxed)
                             }) {
@@ -1374,39 +1389,11 @@ impl Service {
                                         .map_err(|error| error.to_string())
                                 })
                             };
-                            let _ = sender.send(Update::Shell(Reply::Catalog(id, result)));
-                        }
-                        Job::Images(id, revision, paths)
-                            if id == current.load(Ordering::Relaxed)
-                                && revision == latest_images.load(Ordering::Relaxed) =>
-                        {
-                            if cached_generation != id {
-                                decoded_images.clear();
-                                cached_generation = id;
-                            }
-                            let cancelled = || {
-                                id != current.load(Ordering::Relaxed)
-                                    || revision != latest_images.load(Ordering::Relaxed)
-                            };
-                            let publish = |images: &Images, complete| {
-                                let _ = sender.send(Update::Shell(Reply::Images(
-                                    id,
-                                    paths.clone(),
-                                    images.clone(),
-                                    complete,
-                                )));
-                            };
-                            load_images(&paths, &mut decoded_images, cancelled, |images| {
-                                publish(images, false)
-                            });
-                            if !cancelled() {
-                                publish(&decoded_images, true);
-                            }
+                            let _ = sender
+                                .send(Update::Shell(Reply::Catalog(id, result.map(Arc::new))));
                         }
                         Job::Clear(id) if id == current.load(Ordering::Relaxed) => {
-                            decoded_images.clear();
                             crate::desktop::release_connections();
-                            cached_generation = id;
                         }
                         _ => {}
                     }
@@ -1418,15 +1405,17 @@ impl Service {
             search,
             jobs,
             generation,
-            image_request,
+            image_loader,
             actions,
             native_actions,
+            device_actions,
         }
     }
     pub fn load(&self, page: Page) -> u64 {
         self.provider(page.provider())
     }
     pub fn provider(&self, provider: &str) -> u64 {
+        self.image_loader.clear();
         let id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.search.cancel();
         if provider == "apps" {
@@ -1454,15 +1443,28 @@ impl Service {
     pub fn cancel(&self) {
         self.search.cancel();
         self.native_action(vec!["idle".into()], 0);
+        self.image_loader.clear();
         let id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.jobs.send(Job::Clear(id));
     }
+    pub fn cancel_filter(&self) -> u64 {
+        self.search.cancel()
+    }
     pub fn query(&self, model: &mut Model) {
         if model.page != Page::Apps && model.page != Page::Search {
-            if !model.query.is_empty()
-                && model.entries.len() > 100
-                && !matches!(model.page, Page::Audio | Page::Clipboard)
+            if model.query.is_empty() {
+                model.revision = self.search.cancel();
+                if !model.entries.is_empty() {
+                    model.loading = false;
+                }
+            } else if model.large_clipboard_query()
+                || (model.entries.len() > 100
+                    && !matches!(model.page, Page::Audio | Page::Clipboard))
             {
+                model.filtered.clear();
+                model.selected = 0;
+                model.clipboard.first = 0;
+                model.clipboard.scroll = 0;
                 model.loading = true;
                 model.revision =
                     self.search
@@ -1472,18 +1474,21 @@ impl Service {
         }
         model.remote = false;
         model.error.clear();
+        let catalog = (model.page == Page::Apps)
+            .then(|| self.applications.cached())
+            .flatten();
         if model.page == Page::Apps {
-            if let Some(entries) = self.applications.cached() {
-                model.entries = entries;
+            if let Some(entries) = &catalog {
+                model.entries = entries.clone();
             }
             model.filter();
             if model.query.is_empty() {
-                self.search.cancel();
+                model.revision = self.search.cancel();
                 model.loading = false;
                 return;
             }
         } else {
-            model.entries.clear();
+            model.entries = Default::default();
             model.filter();
         }
         let request = crate::search::Request::launcher(
@@ -1492,7 +1497,7 @@ impl Service {
         );
         if model.page == Page::Apps && request.providers == ["desktopapplications", "websearch"] {
             model.loading = model.filtered.is_empty();
-            if self.applications.cached().is_some() {
+            if catalog.is_some() {
                 model.revision =
                     self.search
                         .filter(model.generation, &model.query, &model.entries, true);
@@ -1500,7 +1505,7 @@ impl Service {
             return;
         }
         if model.page == Page::Apps && request.providers != ["desktopapplications", "websearch"] {
-            model.entries.clear();
+            model.entries = Default::default();
             model.filter();
         }
         model.loading = model.entries.is_empty();
@@ -1520,74 +1525,8 @@ impl Service {
             .send((self.generation.load(Ordering::Relaxed), action));
     }
     pub fn images(&self, model: &mut Model) {
-        let paths = model.visible_images();
-        // Moving focus within the same clipboard viewport needs no new work.
-        if paths == model.requested
-            || (model.page == Page::Clipboard
-                && paths.len() == model.requested.len()
-                && paths.iter().all(|key| model.requested.contains(key)))
-        {
-            return;
-        }
-        model.images.retain(|key, _| paths.contains(key));
-        model.images_pending = !paths.is_empty();
-        model.requested = paths.clone();
-        let revision = self.image_request.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self
-            .jobs
-            .send(Job::Images(model.generation, revision, paths));
+        self.image_loader.update(model);
     }
-}
-fn load_images(
-    paths: &[ImageKey],
-    images: &mut Images,
-    cancelled: impl Fn() -> bool + Sync,
-    publish: impl Fn(&Images) + Sync,
-) {
-    images.retain(|key, _| paths.contains(key));
-    let mut pending: Vec<_> = paths
-        .iter()
-        .filter(|key| !images.contains_key(*key))
-        .collect();
-    // Give the focused image a worker while the other fills in cached or small rows.
-    let parallel = pending.len() > 1 && pending[0].1 == ImageKind::Clipboard;
-    if parallel {
-        pending[1..].sort_by_cached_key(|key| crate::thumbnail::clipboard::priority(&key.0));
-    }
-    let queue = std::sync::Mutex::new(pending.into_iter());
-    let images = std::sync::Mutex::new(images);
-    let work = || {
-        while !cancelled() {
-            let Some(key) = queue.lock().unwrap().next() else {
-                break;
-            };
-            let (path, kind) = key;
-            let image = if *kind == ImageKind::Icon {
-                load_icon(path)
-            } else {
-                match load_thumbnail(path, *kind, &cancelled) {
-                    Ok(image) => Some(image),
-                    Err(error) => {
-                        if !cancelled() {
-                            eprintln!("desktop-bar: preview unavailable: {error}");
-                        }
-                        None
-                    }
-                }
-            };
-            if let Some(image) = image {
-                let mut images = images.lock().unwrap();
-                images.insert(key.clone(), Arc::new(image));
-                publish(&images);
-            }
-        }
-    };
-    std::thread::scope(|scope| {
-        if parallel {
-            scope.spawn(work);
-        }
-        work();
-    });
 }
 
 fn load_thumbnail(
@@ -1612,7 +1551,8 @@ fn load_thumbnail(
     }
     let output = crate::process::output(
         &mut command,
-        std::time::Duration::from_secs(8),
+        // Allow desktopctl to enforce its own 15 s wallpaper / 7 s preview deadline.
+        Duration::from_secs(if kind == ImageKind::Wallpaper { 16 } else { 8 }),
         64 * 1024,
         cancelled,
     )
@@ -1667,39 +1607,40 @@ fn load_icon(path: &str) -> Option<tiny_skia::Pixmap> {
 mod tests {
     use super::*;
     #[test]
-    fn clipboard_images_publish_progress_and_reuse_visible_previews() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths: Vec<_> = (0..3)
-            .map(|i| {
-                let path = directory.path().join(format!("{i}.png"));
-                tiny_skia::Pixmap::new(8, 4)
-                    .unwrap()
-                    .save_png(&path)
-                    .unwrap();
-                (path.to_str().unwrap().to_owned(), ImageKind::Clipboard)
-            })
-            .collect();
-        let mut images = Images::new();
-        let counts = std::sync::Mutex::new(Vec::new());
-        load_images(
-            &paths[..2],
-            &mut images,
-            || false,
-            |images| counts.lock().unwrap().push(images.len()),
-        );
-        assert_eq!(counts.into_inner().unwrap(), [1, 2]);
-        let visible = images[&paths[1]].clone();
-        load_images(&paths[1..], &mut images, || true, |_| panic!("cancelled"));
-        assert_eq!(images.len(), 1);
-        assert!(Arc::ptr_eq(&visible, &images[&paths[1]]));
-        load_images(
-            &paths[1..],
-            &mut images,
-            || false,
-            |images| assert_eq!(images.len(), 2),
-        );
-        assert!(Arc::ptr_eq(&visible, &images[&paths[1]]));
-        assert!(!images.contains_key(&paths[0]));
+    fn completed_previews_are_reused_only_while_visible() {
+        let (sender, receiver) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        let loader = images::Loader::start(sender);
+        let mut model = Model::new(Page::Clipboard, 1, &Theme::default());
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            let path = dir.path().join(format!("{i}.png"));
+            tiny_skia::Pixmap::new(8, 4)
+                .unwrap()
+                .save_png(&path)
+                .unwrap();
+            model.entries_mut().push(Entry {
+                image: path.to_str().unwrap().to_owned(),
+                ..Default::default()
+            });
+        }
+        model.filter();
+        loader.update(&mut model);
+        for n in 1..=3 {
+            let Update::Shell(Reply::Images(_, _, images, done)) = receiver.recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(images.len(), n);
+            assert_eq!(done, n == 3);
+            model.images = images;
+        }
+        let key = model.requested[1].clone();
+        let image = model.images[&key].clone();
+        model.navigate(1);
+        model.clipboard.toggle_preview();
+        loader.update(&mut model);
+        assert_eq!(model.images.len(), 1);
+        assert!(Arc::ptr_eq(&image, &model.images[&key]));
+        assert!(!model.images_pending);
     }
 
     #[test]

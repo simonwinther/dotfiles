@@ -444,26 +444,32 @@ fn plain_text(value: &str) -> String {
         .replace("&gt;", ">")
 }
 fn notification_action(method: &str, id: &str) -> zbus::Result<()> {
-    let connection = Connection::session()?;
-    let mako = Proxy::new(
-        &connection,
-        "org.freedesktop.Notifications",
-        "/fr/emersion/Mako",
-        "fr.emersion.Mako",
-    )?;
-    match method {
-        "invoke" => mako.call("InvokeAction", &(id.parse::<u32>().unwrap_or(0), "default")),
-        "dismiss" | "dismiss-all" => {
-            let mut values: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-            if method == "dismiss" {
-                values.insert("id", id.parse::<u32>().unwrap_or(0).into());
-            } else {
-                values.insert("all", true.into());
+    crate::bus::query(async {
+        let connection = zbus::Connection::session().await?;
+        let mako = zbus::Proxy::new(
+            &connection,
+            "org.freedesktop.Notifications",
+            "/fr/emersion/Mako",
+            "fr.emersion.Mako",
+        )
+        .await?;
+        match method {
+            "invoke" => {
+                mako.call("InvokeAction", &(id.parse::<u32>().unwrap_or(0), "default"))
+                    .await
             }
-            mako.call("DismissNotifications", &(values,))
+            "dismiss" | "dismiss-all" => {
+                let mut values: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+                if method == "dismiss" {
+                    values.insert("id", id.parse::<u32>().unwrap_or(0).into());
+                } else {
+                    values.insert("all", true.into());
+                }
+                mako.call("DismissNotifications", &(values,)).await
+            }
+            _ => Ok(()),
         }
-        _ => Ok(()),
-    }
+    })
 }
 async fn bluetooth() -> anyhow::Result<Vec<Entry>> {
     let connection = bus(true).await?;

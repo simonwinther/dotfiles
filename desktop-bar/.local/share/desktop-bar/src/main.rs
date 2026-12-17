@@ -703,15 +703,17 @@ impl App {
         let entries = std::sync::Arc::get_mut(&mut request)
             .map(|request| std::mem::take(&mut request.options.entries))
             .unwrap_or_else(|| request.options.entries.clone());
-        model.entries = entries
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| shell::Entry {
-                id: index.to_string(),
-                name: value,
-                ..Default::default()
-            })
-            .collect();
+        model.entries = std::sync::Arc::new(
+            entries
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| shell::Entry {
+                    id: index.to_string(),
+                    name: value,
+                    ..Default::default()
+                })
+                .collect(),
+        );
         model.loading = false;
         model.picker = Some(request);
         model.filter();
@@ -791,7 +793,7 @@ impl App {
         let mut model = shell::Model::new(shell::Page::Menu, self.shell.provider(""), &self.theme);
         model.title = "Actions".into();
         model.provider = format!("actions/{provider}");
-        model.entries = entries;
+        model.entries = std::sync::Arc::new(entries);
         model.loading = false;
         model.filter();
         self.open_notch(index, Kind::Shell(Box::new(model)));
@@ -861,7 +863,7 @@ impl App {
                 model.refreshing = false;
                 match result {
                     Ok(entries) => {
-                        model.entries = entries;
+                        model.entries = std::sync::Arc::new(entries);
                         model.remote = true;
                         model.error.clear();
                     }
@@ -881,6 +883,14 @@ impl App {
                 }
                 model.loading = false;
                 model.filtered = filtered;
+                if model.page == shell::Page::Clipboard {
+                    model.filtered.retain(|&i| {
+                        model
+                            .entries
+                            .get(i)
+                            .is_some_and(|entry| model.clipboard.accepts(entry))
+                    });
+                }
                 model.selected = 0;
                 model.cursor.snap(0.0);
                 self.shell.images(model);
@@ -894,7 +904,11 @@ impl App {
                     .clipboard
                     .selected
                     .retain(|id| entries.iter().any(|entry| &entry.id == id));
-                model.entries = entries;
+                model.entries = std::sync::Arc::new(entries);
+                if model.large_clipboard_query() {
+                    model.revision = self.shell.cancel_filter();
+                    model.loading = false;
+                }
                 model.filter();
                 if let Some(position) = model
                     .filtered
@@ -936,13 +950,15 @@ impl App {
                 model.loading = false;
                 match result {
                     Ok(entries) if model.page == shell::Page::Controls => {
-                        for entry in entries {
-                            if let Some(previous) =
-                                model.entries.iter_mut().find(|item| item.id == entry.id)
+                        for entry in std::sync::Arc::unwrap_or_clone(entries) {
+                            if let Some(previous) = model
+                                .entries_mut()
+                                .iter_mut()
+                                .find(|item| item.id == entry.id)
                             {
                                 *previous = entry;
                             } else {
-                                model.entries.push(entry);
+                                model.entries_mut().push(entry);
                             }
                         }
                     }
@@ -952,7 +968,9 @@ impl App {
                     }
                     Err(error) => model.error = error,
                 }
-                model.filter();
+                if !model.large_clipboard_query() {
+                    model.filter();
+                }
                 if !model.query.is_empty() {
                     self.shell.query(model);
                 }
@@ -1391,7 +1409,7 @@ impl App {
             {
                 let value = (level as i32 + if keysym == Keysym::Right { 5 } else { -5 })
                     .clamp(0, 100) as u32;
-                model.entries[i].level = Some(value);
+                model.entries_mut()[i].level = Some(value);
                 let mut args = model.entries[i].command[1..].to_vec();
                 args[1] = format!("{}-volume", model.entries[i].category);
                 args[3] = value.to_string();
@@ -1438,11 +1456,9 @@ impl App {
             Keysym::End => model.navigate(model.filtered.len() as i32),
             Keysym::BackSpace => {
                 model.query.pop();
-                model.filter();
             }
             _ if self.modifiers.ctrl && event.keysym == Keysym::u => {
                 model.query.clear();
-                model.filter();
             }
             _ if !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo => {
                 if let Some(value) = event.utf8
@@ -1451,7 +1467,6 @@ impl App {
                 {
                     model.query.push_str(&value);
                     model.search_focused = true;
-                    model.filter();
                 }
             }
             _ => return,
@@ -1465,6 +1480,11 @@ impl App {
                 self.remember_parent();
                 self.show_provider("clipboard", query.trim_start());
                 return;
+            }
+            if !model.large_clipboard_query()
+                && !matches!(model.page, shell::Page::Apps | shell::Page::Search)
+            {
+                model.filter();
             }
             self.shell.query(model);
         }
@@ -1513,6 +1533,9 @@ impl App {
                     && let Kind::Shell(model) = &mut f.panel.kind
                 {
                     model.generation = self.shell.load(shell::Page::Clipboard);
+                    // The old generation can no longer finish its in-flight previews.
+                    model.requested.clear();
+                    model.images_pending = false;
                     model.loading = true;
                     model.error.clear();
                 }
@@ -3198,7 +3221,7 @@ impl App {
                     let i = model.filtered[row];
                     if model.entries[i].level.is_some() {
                         let value = ((x - 422.0) / 112.0 * 100.0).round().clamp(0.0, 100.0) as u32;
-                        model.entries[i].level = Some(value);
+                        model.entries_mut()[i].level = Some(value);
                         let mut args = model.entries[i].command[1..].to_vec();
                         args[1] = format!("{}-volume", model.entries[i].category);
                         args[3] = value.to_string();
@@ -3755,7 +3778,7 @@ impl PointerHandler for App {
                                 && let Kind::Shell(model) = &mut f.panel.kind
                                 && model.generation == *id
                             {
-                                for item in &mut model.entries {
+                                for item in model.entries_mut() {
                                     if item.command.get(3) == Some(target)
                                         && item.category == *category
                                     {

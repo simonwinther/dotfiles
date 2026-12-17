@@ -1,7 +1,6 @@
 use crate::{draw, theme::Color};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use memmap2::Mmap;
-use std::os::unix::process::CommandExt;
 use std::{collections::HashMap, fs::File, path::PathBuf, process::Command};
 
 struct Glyph {
@@ -36,21 +35,28 @@ pub struct Text {
     loaded_tables: bool,
 }
 
+fn font_index(c: char) -> usize {
+    usize::from(matches!(c as u32, 0xe000..=0xf8ff | 0xf0000..))
+}
+
+fn font_scale(font: &FontRef<'_>, px: f32) -> PxScale {
+    // CSS sizes describe the em square, ab_glyph uses ascent minus descent.
+    PxScale::from(
+        px * font.height_unscaled() / font.units_per_em().unwrap_or(font.height_unscaled()),
+    )
+}
+
 fn font_path(family: &str, env: &str) -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os(env).filter(|v| !v.is_empty()) {
         return Ok(path.into());
     }
-    let mut command = Command::new("fc-match");
-    unsafe {
-        command.pre_exec(|| {
-            crate::reset_child_signals();
-            Ok(())
-        });
-    }
-    let result = command
-        .args(["--format", "%{file}", family])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let result = crate::process::output(
+        Command::new("fc-match").args(["--format", "%{file}", family]),
+        std::time::Duration::from_secs(2),
+        16 * 1024,
+        || false,
+    )
+    .map_err(|e| e.to_string())?;
     let path = PathBuf::from(String::from_utf8_lossy(&result.stdout).trim());
     if !result.status.success() || !path.is_file() {
         return Err(format!("Font unavailable: {family}"));
@@ -101,8 +107,26 @@ impl Text {
         }
         self.loaded_tables = false;
     }
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
+    /// Measure long, mostly off-screen text without rasterizing every character.
+    pub fn measure(&mut self, px: f32) -> impl Fn(char) -> f32 + '_ {
+        self.loaded_tables = true;
+        let fonts = self.fonts.each_ref().map(|bytes| {
+            let font = FontRef::try_from_slice(bytes).unwrap();
+            let scale = font_scale(&font, px);
+            font.into_scaled(scale)
+        });
+        move |c| {
+            let font = &fonts[font_index(c)];
+            font.h_advance(font.glyph_id(c))
+        }
+    }
+
     fn glyph(&mut self, c: char, px: f32) -> &Glyph {
-        let icon = usize::from((c as u32 >= 0xe000 && c as u32 <= 0xf8ff) || c as u32 >= 0xf0000);
+        let icon = font_index(c);
         // Font, character and size packed into one word; lookups happen for
         // every character measured or drawn.
         let key = (u64::from((px * 64.0).round() as u32) << 22) | (u64::from(c) << 1) | icon as u64;
@@ -113,12 +137,8 @@ impl Text {
             }
             // FontRef borrows the mmap and parses tables lazily, without a raster font atlas.
             let font = FontRef::try_from_slice(&self.fonts[icon]).unwrap();
-            // CSS sizes describe the em square; ab_glyph's PxScale describes
-            // ascent minus descent. Converting keeps labels equal to Pango's
-            // pixel sizes, including fonts with tall icon metrics.
-            let px =
-                px * font.height_unscaled() / font.units_per_em().unwrap_or(font.height_unscaled());
-            let scaled = font.as_scaled(PxScale::from(px));
+            let px = font_scale(&font, px);
+            let scaled = font.as_scaled(px);
             let id = scaled.glyph_id(c);
             let mut glyph = Glyph {
                 width: 0,

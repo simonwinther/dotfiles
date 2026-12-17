@@ -5,7 +5,7 @@
 //! sub-millisecond round trip with no process involved.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -48,16 +48,30 @@ fn socket_path(name: &str) -> Option<PathBuf> {
     Some(runtime_dir().join("hypr").join(signature).join(name))
 }
 
-/// Send one request to the command socket and read the whole reply.
+/// Bound the entire exchange, including a full listen queue or a slow stream.
 fn request(payload: &str) -> Option<String> {
-    let stream = UnixStream::connect(socket_path(".socket.sock")?).ok()?;
-    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
-    stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
-    let mut stream = stream;
-    stream.write_all(payload.as_bytes()).ok()?;
-    let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).ok()?;
-    Some(String::from_utf8_lossy(&reply).into_owned())
+    command(socket_path(".socket.sock")?, payload, IO_TIMEOUT)
+}
+
+fn command(path: PathBuf, payload: &str, timeout: Duration) -> Option<String> {
+    use futures_lite::{AsyncReadExt, AsyncWriteExt};
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    async_io::block_on(futures_lite::future::race(
+        async {
+            let mut stream = async_io::Async::<UnixStream>::connect(path).await.ok()?;
+            stream.write_all(payload.as_bytes()).await.ok()?;
+            let mut reply = Vec::new();
+            stream.take(LIMIT + 1).read_to_end(&mut reply).await.ok()?;
+            if reply.len() as u64 > LIMIT {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&reply).into_owned())
+        },
+        async {
+            async_io::Timer::after(timeout).await;
+            None
+        },
+    ))
 }
 
 pub fn focused_output() -> Option<String> {
@@ -71,7 +85,13 @@ pub fn focused_output() -> Option<String> {
 }
 
 pub fn active_window() -> Option<String> {
-    let reply: serde_json::Value = serde_json::from_str(&request("j/activewindow")?).ok()?;
+    // Capture before taking keyboard focus. Fail closed if there is no prompt answer.
+    let response = command(
+        socket_path(".socket.sock")?,
+        "j/activewindow",
+        Duration::from_millis(150),
+    )?;
+    let reply: serde_json::Value = serde_json::from_str(&response).ok()?;
     reply["address"].as_str().map(str::to_owned)
 }
 
