@@ -130,23 +130,38 @@ def thumbnail(source, cache, fit=False, *, preview=False):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
     target = directory / (key + ".png")
-    if not target.exists():
-        with tempfile.TemporaryDirectory(prefix=".thumbnail-", dir=directory) as temporary:
-            output = Path(temporary) / "image.png"
-            # A focused preview fits within the bar's one-megapixel PNG limit.
-            # Keep its natural aspect ratio so tall images can use the full pane.
-            geometry = "1440x720>" if preview else "320x180" if fit else "320x180^"
-            output_args = (["-strip", "PNG32:" + str(output)] if preview else
-                           ["-background", "none", "-gravity", "center", "-extent", "320x180", str(output)])
-            subprocess.run([
-                "magick", "-limit", "memory", "64MiB", "-limit", "map", "128MiB",
-                "-define", "jpeg:size=2880x1440" if preview else "jpeg:size=640x360",
-                str(source) + "[0]", "-auto-orient", "-thumbnail", geometry, *output_args,
-            ], check=True, capture_output=True, timeout=7 if preview else 15)
-            output.chmod(0o600)
-            os.replace(output, target)
-    target.touch()
-    for old in sorted(directory.glob("*.png"), key=lambda path: path.stat().st_mtime, reverse=True)[256:]:
+    if target.is_file():
+        try:
+            os.utime(target)
+            return str(target)
+        except FileNotFoundError:
+            pass  # Another worker evicted the thumbnail.
+    geometry = "1440x720>" if preview else "320x180" if fit else "320x180^"
+    output_args = (["-strip", "PNG32:-"] if preview else
+                   ["-background", "none", "-gravity", "center", "-extent", "320x180", "png:-"])
+    # The bar cancels obsolete conversions by terminating their process group.
+    # An anonymous file closes on exit even if Python cannot run cleanup code.
+    with tempfile.TemporaryFile(dir=directory) as image:
+        subprocess.run([
+            "magick", "-limit", "memory", "64MiB", "-limit", "map", "128MiB",
+            "-define", "jpeg:size=2880x1440" if preview else "jpeg:size=640x360",
+            str(source) + "[0]", "-auto-orient", "-thumbnail", geometry, *output_args,
+        ], check=True, stdout=image, stderr=subprocess.PIPE, timeout=7 if preview else 15)
+        image.seek(0)
+        data = image.read(4 * 1024 * 1024 + 1)
+        if not data or len(data) > 4 * 1024 * 1024:
+            raise ValueError("Invalid thumbnail size")
+        with tempfile.NamedTemporaryFile(dir=directory, delete_on_close=False) as output:
+            output.write(data)
+            output.close()
+            os.replace(output.name, target)
+    entries = []
+    for path in directory.glob("*.png"):
+        try:
+            entries.append((path.stat().st_mtime_ns, path))
+        except FileNotFoundError:
+            continue
+    for _, old in sorted(entries, reverse=True)[256:]:
         old.unlink(missing_ok=True)
     return str(target)
 
