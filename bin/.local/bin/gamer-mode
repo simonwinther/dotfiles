@@ -61,7 +61,10 @@ def system_mode(action):
     helper = shutil.which('gamer-mode-system')
     if not helper:
         raise OSError('gamer-mode-system is unavailable; install the system configuration first')
-    subprocess.run(['sudo', '-n', str(Path(helper).resolve()), action], check=True)
+    command = ['sudo', '-n', str(Path(helper).resolve()), action]
+    if action == 'status':
+        return subprocess.check_output(command, text=True).strip()
+    subprocess.run(command, check=True)
 
 
 def enter_system_mode(path, state):
@@ -104,17 +107,30 @@ def main():
     with (directory / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = json.loads(path.read_text()) if path.exists() else None
+        # A final logout can remove the user journal while the system guards
+        # survive in /run. Never guess which services belonged to the old login.
+        system_only = None
+        if not state and args.action in ("status", "toggle") and shutil.which("gamer-mode-system"):
+            status = system_mode("status")
+            if status.startswith("Stopped system units:"):
+                system_only = status
+            elif status != "System gaming mode: off":
+                raise ValueError("Unrecognized system gaming mode status")
         if args.action == "toggle":
-            args.action = "off" if state else "on"
+            args.action = "off" if state or system_only else "on"
         if args.action == "status":
-            print("Gaming mode: " + ("on" if state else "off"))
+            print("Gaming mode: " + ("on" if state or system_only else "off"))
             if state:
                 print("Stopped: " + ", ".join(state["units"]))
                 if state.get('system'):
-                    system_mode('status')
+                    print(system_mode('status'))
+            elif system_only:
+                print(system_only)
         elif args.action == "off":
             if state:
                 restore(path, state)
+            elif shutil.which("gamer-mode-system"):
+                system_mode("off")
             print("Gaming mode off; previous services restored.")
         elif state:
             enter_system_mode(path, state)

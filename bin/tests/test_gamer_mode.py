@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,13 @@ class GamingModeTest(unittest.TestCase):
         self.calls = []
         self.fail = None
         self.system_calls = []
+        self.system_active = False
+
+    def system_mode(self, action):
+        self.system_calls.append(action)
+        if action == "status":
+            return "Stopped system units: docker.service" if self.system_active else "System gaming mode: off"
+        self.system_active = action == "on"
 
     def ctl(self, action, *args, check=True):
         unit = args[-1]
@@ -46,7 +54,7 @@ class GamingModeTest(unittest.TestCase):
              patch('sys.argv', ['gamer-mode', *args]), \
              patch.object(mode, 'systemctl', self.ctl), \
              patch.object(mode.shutil, 'which', return_value='/system/helper'), \
-             patch.object(mode, 'system_mode', side_effect=self.system_calls.append), \
+             patch.object(mode, 'system_mode', side_effect=self.system_mode), \
              patch.object(mode, 'browser_is_windowless', return_value=windowless):
             mode.main()
 
@@ -119,6 +127,25 @@ class GamingModeTest(unittest.TestCase):
              patch.object(mode.subprocess, 'run') as run:
             mode.system_mode('on')
         run.assert_called_once_with(['sudo', '-n', str(executable), 'on'], check=True)
+
+    def test_logout_keeps_system_mode_visible_and_toggle_recovers_it(self):
+        self.system_active = True
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.run_mode("status")
+        self.assertIn("Gaming mode: on", output.getvalue())
+        self.assertIn("docker.service", output.getvalue())
+        self.run_mode("toggle", "--keep-menu")
+        self.assertEqual(self.system_calls, ["status", "status", "off"])
+        self.assertFalse(self.system_active)
+        self.assertEqual(self.calls, [])
+
+    def test_off_without_a_user_journal_is_idempotent(self):
+        self.system_active = True
+        self.run_mode("off")
+        self.run_mode("off")
+        self.assertEqual(self.system_calls, ["off", "off"])
+        self.assertFalse(self.system_active)
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == '__main__':
