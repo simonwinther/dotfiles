@@ -130,10 +130,10 @@ selected it presses Ctrl+A and copies the whole field. The revised text replaces
 that selection with Ctrl+V in the original window. Surrounding whitespace is
 kept. In terminals, Ctrl+A and Ctrl+C are shell keys and TUIs such as OpenCode
 handle their own mouse selections, so revision uses the text you last copied
-(dragging over text in OpenCode copies it; in a shell, select and press
-Ctrl+Shift+C). The result is only copied to the clipboard; paste it with
-Ctrl+Shift+V. A terminal cannot reliably select and replace a TUI's input, so
-pasting there would add the text rather than replace it. While you speak, the
+(dragging over text in OpenCode copies it). The result stays on the clipboard
+for manual pasting. In this Ghostty configuration, copy a selection with Ctrl+C
+and paste with Ctrl+V. Other terminals commonly use Ctrl+Shift+C and Ctrl+Shift+V.
+Automatic replacement is unreliable in terminal applications. While you speak, the
 overlay shows `ON:` and the first line of the text being revised.
 
 Spoken punctuation commands are disabled for instructions, so "add a comma"

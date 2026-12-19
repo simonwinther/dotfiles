@@ -1007,12 +1007,13 @@ def clipboard_paste(args):
             window = json.loads(run(["hyprctl", "-j", "activewindow"], capture=True).stdout)
             if window.get("address") != target:
                 raise ValueError("Paste target changed; the item remains copied")
-            terminal = window.get("class", "").lower() in {
-                "com.mitchellh.ghostty", "ghostty", "kitty", "alacritty", "foot", "footclient",
+            # Ghostty's desktop configuration binds paste to Ctrl+V.
+            shift_paste = window.get("class", "").lower() in {
+                "kitty", "alacritty", "foot", "footclient",
                 "org.wezfurlong.wezterm", "wezterm", "org.gnome.terminal", "gnome-terminal-server",
                 "konsole", "xterm", "urxvt", "st-256color",
             }
-            mods = "CTRL SHIFT" if terminal else "CTRL"
+            mods = "CTRL SHIFT" if shift_paste else "CTRL"
             selector = json.dumps("address:" + target)
             run(["hyprctl", "eval", f'hl.dispatch(hl.dsp.send_shortcut({{ mods = "{mods}", key = "V", window = {selector} }}))'])
             return

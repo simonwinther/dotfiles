@@ -80,14 +80,7 @@ pub async fn paste(c: &Config) -> Result<()> {
     let (window, _) = tokio::join!(active_window(), lua());
     let window = window.map_err(|e| anyhow::anyhow!("Automatic paste skipped: {e}"))?;
     let (mods, key) = match method {
-        "hyprctl-super-v" => (
-            if window.terminal {
-                "CTRL SHIFT"
-            } else {
-                "CTRL"
-            },
-            "V",
-        ),
+        "hyprctl-super-v" => (window.paste_mods, "V"),
         "hyprctl-ctrl-v" => ("CTRL", "V"),
         "hyprctl-ctrl-shift-v" => ("CTRL SHIFT", "V"),
         "hyprctl-shift-insert" => ("SHIFT", "Insert"),
@@ -99,6 +92,7 @@ pub async fn paste(c: &Config) -> Result<()> {
 pub struct Window {
     pub address: String,
     pub terminal: bool,
+    paste_mods: &'static str,
 }
 
 pub async fn active_window() -> Result<Window> {
@@ -115,9 +109,9 @@ pub async fn active_window() -> Result<Window> {
         !(class == "Tk" && window["title"] == "Dictate") && class != "local.dictate.overlay",
         "overlay has focus"
     );
-    let terminal = [
-        "com.mitchellh.ghostty",
-        "ghostty",
+    // Ghostty uses Ctrl+V here, but revision must still treat it as a terminal.
+    let ghostty = matches!(class, "com.mitchellh.ghostty" | "ghostty") || class.contains("Ghostty");
+    let shift_paste = [
         "Alacritty",
         "alacritty",
         "kitty",
@@ -129,11 +123,11 @@ pub async fn active_window() -> Result<Window> {
         "URxvt",
         "st",
     ]
-    .contains(&class)
-        || class.contains("Ghostty");
+    .contains(&class);
     Ok(Window {
         address: address.into(),
-        terminal,
+        terminal: ghostty || shift_paste,
+        paste_mods: if shift_paste { "CTRL SHIFT" } else { "CTRL" },
     })
 }
 

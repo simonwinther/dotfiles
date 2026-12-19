@@ -654,7 +654,7 @@ async fn killed_worker_recovers_recording_on_next_status() {
 }
 
 #[tokio::test]
-async fn terminal_paste_targets_focused_window_and_uses_lua_provider() {
+async fn ghostty_paste_targets_focused_window_with_ctrl_v() {
     let (url, first, server) = realtime(Some("Paste into terminal.")).await;
     let desktop = Desktop::new(&url, "AUTO_PASTE=1\nPASTE_DELAY=0");
     fs::write(desktop.root.join("tools/hyprctl"),"#!/bin/sh\ncase \"$1\" in\nactivewindow) echo '{\"class\":\"com.mitchellh.ghostty\",\"address\":\"0x42\"}' ;;\nstatus) echo 'configProvider: lua' ;;\ndispatch) printf '%s' \"$2\" > \"$DICTATE_TEST_PASTE\"; echo ok ;;\n*) exit 1 ;;\nesac\n").unwrap();
@@ -668,7 +668,8 @@ async fn terminal_paste_targets_focused_window_and_uses_lua_provider() {
     desktop.idle().await;
     let dispatched = fs::read_to_string(desktop.root.join("paste.txt")).unwrap();
     assert!(dispatched.contains("hl.dsp.send_shortcut"));
-    assert!(dispatched.contains("CTRL SHIFT"));
+    assert!(dispatched.contains("CTRL"));
+    assert!(!dispatched.contains("SHIFT"));
     assert!(dispatched.contains("address:0x42"));
     server.await.unwrap();
 }

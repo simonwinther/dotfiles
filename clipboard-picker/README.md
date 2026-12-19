@@ -38,8 +38,9 @@ Ctrl+Shift+A clears the selection.
   Pinned entries cannot be
   removed until unpinned, matching the history provider's rules.
 
-Batch paste uses Ctrl+V, or Ctrl+Shift+V for recognized terminals. It never presses
-Enter or sends a message. The original window must remain focused; changing
+Batch paste uses Ctrl+V for Ghostty and graphical apps, and Ctrl+Shift+V for
+other recognized terminals. It never presses Enter or sends a message.
+The original window must remain focused. Changing
 windows stops the remaining batch. Clipboard ownership is held for the interval
 set in the menu (default 800 ms per entry). Increase it for slow image imports.
 The last item remains copied after the batch. A receiving app must accept the

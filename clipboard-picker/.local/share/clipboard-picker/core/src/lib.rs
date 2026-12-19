@@ -328,7 +328,7 @@ pub fn active_window() -> Result<Value> {
 pub trait Desktop {
     fn active(&mut self) -> Result<Value>;
     fn copy(&mut self, payload: &Payload) -> Result<()>;
-    fn paste(&mut self, address: &str, terminal: bool) -> Result<()>;
+    fn paste(&mut self, address: &str, shift: bool) -> Result<()>;
     fn wait(&mut self, duration: Duration);
 }
 
@@ -340,8 +340,8 @@ impl Desktop for Hyprland {
     fn copy(&mut self, payload: &Payload) -> Result<()> {
         copy(payload)
     }
-    fn paste(&mut self, address: &str, terminal: bool) -> Result<()> {
-        let mods = if terminal { "CTRL SHIFT" } else { "CTRL" };
+    fn paste(&mut self, address: &str, shift: bool) -> Result<()> {
+        let mods = if shift { "CTRL SHIFT" } else { "CTRL" };
         let selector = serde_json::to_string(&format!("address:{address}"))?;
         let code = format!(
             "hl.dispatch(hl.dsp.send_shortcut({{ mods = \"{mods}\", key = \"V\", window = {selector} }}))"
@@ -378,6 +378,12 @@ pub fn terminal(class: &str) -> bool {
     )
 }
 
+fn shift_paste(class: &str) -> bool {
+    terminal(class)
+        && !class.eq_ignore_ascii_case("com.mitchellh.ghostty")
+        && !class.eq_ignore_ascii_case("ghostty")
+}
+
 pub fn paste_batch(
     desktop: &mut impl Desktop,
     target: &str,
@@ -407,7 +413,7 @@ pub fn paste_batch(
             window["address"].as_str() == Some(target),
             "Paste stopped: destination changed; this item remains copied"
         );
-        desktop.paste(target, terminal(window["class"].as_str().unwrap_or("")))?;
+        desktop.paste(target, shift_paste(window["class"].as_str().unwrap_or("")))?;
         // Most receivers read clipboard bytes asynchronously. Keep ownership
         // stable during their import and check focus again before the next item.
         desktop.wait(delay);
@@ -631,9 +637,9 @@ mod tests {
                 .push(String::from_utf8(p.bytes.clone()).unwrap());
             Ok(())
         }
-        fn paste(&mut self, target: &str, is_terminal: bool) -> Result<()> {
+        fn paste(&mut self, target: &str, shift: bool) -> Result<()> {
             assert_eq!(target, "original");
-            assert!(is_terminal);
+            assert!(!shift);
             self.events.push("paste".into());
             Ok(())
         }
@@ -646,6 +652,14 @@ mod tests {
                 bytes: s.as_bytes().to_vec(),
             })
             .into()
+    }
+    #[test]
+    fn ghostty_uses_the_desktop_paste_binding() {
+        assert!(terminal("com.mitchellh.ghostty"));
+        assert!(!shift_paste("com.mitchellh.ghostty"));
+        assert!(!shift_paste("Ghostty"));
+        assert!(!shift_paste("firefox"));
+        assert!(shift_paste("kitty"));
     }
     #[test]
     fn batch_preserves_selection_order_and_stops_on_focus_change() {
