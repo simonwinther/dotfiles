@@ -144,6 +144,16 @@ impl Desktop {
         .await
         .expect("recorder must capture the required audio duration before stopping");
     }
+    async fn record_once(&self, mode: &str, first: oneshot::Receiver<()>) {
+        self.ok(&[mode, "start"]).await;
+        timeout(Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap();
+        self.wait_audio_ms(100).await;
+        self.ok(&[mode, "stop"]).await;
+        self.idle().await;
+    }
     async fn kill_worker_after_audio(&self, header_bytes: u64) {
         let state = self.state();
         let audio = PathBuf::from(state["audio_file"].as_str().unwrap());
@@ -802,6 +812,13 @@ async fn interrupted_batch_header_is_repaired_for_recovery() {
 
 /// Answers one Responses API request and returns its JSON body.
 async fn responses(revised: &'static str) -> (String, tokio::task::JoinHandle<Value>) {
+    responses_with_status(revised, "completed").await
+}
+
+async fn responses_with_status(
+    revised: &'static str,
+    status: &'static str,
+) -> (String, tokio::task::JoinHandle<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -827,7 +844,7 @@ async fn responses(revised: &'static str) -> (String, tokio::task::JoinHandle<Va
                 }
             }
         };
-        let reply = json!({"output":[{"type":"message","content":[{"type":"output_text","text":revised}]}]}).to_string();
+        let reply = json!({"status":status,"output":[{"type":"message","content":[{"type":"output_text","text":revised}]}]}).to_string();
         stream
             .write_all(
                 format!(
@@ -848,11 +865,27 @@ fn revision_desktop(realtime_url: &str, responses_url: &str, class: &str) -> Des
         realtime_url,
         &format!("OPENAI_RESPONSES_URL={responses_url}\nREVISE_COPY_TIMEOUT_MS=150"),
     );
-    // Ctrl+C copies only after Ctrl+A, simulating a field with no selection.
+    // Missing selection or field text leaves the clipboard marker unchanged.
     fs::write(
         desktop.root.join("tools/hyprctl"),
         format!(
-            "#!/bin/sh\ncase \"$1\" in\nactivewindow) echo '{{\"class\":\"{class}\",\"address\":\"0x42\"}}' ;;\nstatus) echo 'configProvider: lua' ;;\ndispatch)\n  printf '%s\\n' \"$2\" >> \"$DICTATE_TEST_PASTE\"\n  case \"$2\" in\n  *'key = \"A\"'*) touch \"$DICTATE_TEST_PASTE.all\" ;;\n  *'key = \"C\"'*) if test -f \"$DICTATE_TEST_PASTE.all\"; then printf '  Teh fild\\n' > \"$DICTATE_TEST_CLIPBOARD\"; fi ;;\n  esac\n  echo ok ;;\n*) exit 1 ;;\nesac\n"
+            r#"#!/bin/sh
+case "$1" in
+activewindow) echo '{{"class":"{class}","address":"0x42"}}' ;;
+status) echo 'configProvider: lua' ;;
+dispatch)
+  printf '%s\n' "$2" >> "$DICTATE_TEST_PASTE"
+  case "$2" in
+  *'key = "A"'*) touch "$DICTATE_TEST_PASTE.all" ;;
+  *'key = "C"'*)
+    source="$DICTATE_TEST_PASTE.selection"
+    if test -f "$DICTATE_TEST_PASTE.all"; then source="$DICTATE_TEST_PASTE.field"; fi
+    if test -f "$source"; then cat "$source" > "$DICTATE_TEST_CLIPBOARD"; fi ;;
+  esac
+  echo ok ;;
+*) exit 1 ;;
+esac
+"#
         ),
     )
     .unwrap();
@@ -874,6 +907,7 @@ async fn revision_selects_field_without_selection_and_pastes_over_it() {
     let (url, first, server) = realtime(Some("fix the spelling, add a comma")).await;
     let (responses_url, request) = responses("The field\n").await;
     let desktop = revision_desktop(&url, &responses_url, "firefox");
+    fs::write(desktop.root.join("paste.txt.field"), "  Teh fild\n").unwrap();
     desktop.ok(&["revise", "start"]).await;
     timeout(Duration::from_secs(2), first)
         .await
@@ -906,19 +940,112 @@ async fn revision_selects_field_without_selection_and_pastes_over_it() {
 }
 
 #[tokio::test]
+async fn revision_never_expands_or_replaces_a_selection_after_a_failed_read() {
+    for (script, selected_all) in [
+        ("exit 1", false),
+        ("exec sleep 2", false),
+        ("exit 0", false),
+        (
+            r#"test ! -f "$DICTATE_TEST_PASTE.all" && cat "$DICTATE_TEST_CLIPBOARD""#,
+            true,
+        ),
+    ] {
+        let (url, first, server) = realtime(Some("fix the spelling")).await;
+        let (responses_url, request) = responses("unexpected revision").await;
+        let desktop = revision_desktop(&url, &responses_url, "firefox");
+        fs::write(desktop.root.join("paste.txt.field"), "whole field").unwrap();
+        if !selected_all {
+            fs::write(desktop.root.join("paste.txt.selection"), "selection").unwrap();
+        }
+        fs::write(
+            desktop.root.join("tools/wl-paste"),
+            format!("#!/bin/sh\n{script}\n"),
+        )
+        .unwrap();
+        desktop.record_once("revise", first).await;
+        let keys = fs::read_to_string(desktop.root.join("paste.txt")).unwrap();
+        assert_eq!(keys.contains(r#"key = "A""#), selected_all, "{script}");
+        assert!(!keys.contains(r#"key = "V""#));
+        assert!(!desktop.root.join("last.txt").exists());
+        let log = fs::read_to_string(desktop.root.join("last.log")).unwrap();
+        assert!(log.contains("event=failed"), "{log}");
+        assert!(!log.contains("event=revise_started"), "{log}");
+        assert!(!request.is_finished());
+        request.abort();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unchanged_markers_allow_revision_of_an_empty_field() {
+    let (url, first, server) = realtime(Some("write a greeting")).await;
+    let (responses_url, request) = responses("Hello").await;
+    let desktop = revision_desktop(&url, &responses_url, "firefox");
+    desktop.record_once("revise", first).await;
+    let sent = timeout(Duration::from_secs(2), request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        sent["input"]
+            .as_str()
+            .unwrap()
+            .contains("<text>\n\n</text>")
+    );
+    assert_eq!(
+        fs::read_to_string(desktop.root.join("clipboard.txt")).unwrap(),
+        "Hello"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_text_cannot_replace_the_selection_or_raw_transcript() {
+    for mode in ["revise", "live"] {
+        let (url, first, server) = realtime(Some("Keep this sentence.")).await;
+        let (responses_url, request) = responses_with_status("Keep", "incomplete").await;
+        let desktop = if mode == "revise" {
+            let desktop = revision_desktop(&url, &responses_url, "firefox");
+            fs::write(desktop.root.join("paste.txt.selection"), "selection").unwrap();
+            desktop
+        } else {
+            Desktop::new(
+                &url,
+                &format!("CLEANUP_LLM=1\nOPENAI_RESPONSES_URL={responses_url}"),
+            )
+        };
+        desktop.record_once(mode, first).await;
+        let sent = timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap();
+        let clipboard = fs::read_to_string(desktop.root.join("clipboard.txt")).unwrap();
+        if mode == "revise" {
+            assert!(
+                sent["input"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<text>\nselection\n</text>")
+            );
+            assert_eq!(clipboard, "selection");
+            let keys = fs::read_to_string(desktop.root.join("paste.txt")).unwrap();
+            assert!(!keys.contains(r#"key = "A""#));
+            assert!(!keys.contains(r#"key = "V""#));
+            assert!(!desktop.root.join("last.txt").exists());
+        } else {
+            assert_eq!(clipboard, "Keep this sentence.");
+        }
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn terminal_revision_uses_clipboard_and_only_copies_the_result() {
     let (url, first, server) = realtime(Some("fix the typo")).await;
     let (responses_url, request) = responses("git commit -m wip").await;
     let desktop = revision_desktop(&url, &responses_url, "com.mitchellh.ghostty");
     fs::write(desktop.root.join("clipboard.txt"), "git comit -m wip").unwrap();
-    desktop.ok(&["revise", "start"]).await;
-    timeout(Duration::from_secs(2), first)
-        .await
-        .unwrap()
-        .unwrap();
-    desktop.wait_audio_ms(100).await;
-    desktop.ok(&["revise", "stop"]).await;
-    desktop.idle().await;
+    desktop.record_once("revise", first).await;
     assert!(
         request.await.unwrap()["input"]
             .as_str()
@@ -958,14 +1085,7 @@ async fn live_llm_cleanup_removes_fillers_before_delivery() {
         &url,
         &format!("CLEANUP_LLM=1\nOPENAI_RESPONSES_URL={responses_url}"),
     );
-    desktop.ok(&["live", "start"]).await;
-    timeout(Duration::from_secs(2), first)
-        .await
-        .unwrap()
-        .unwrap();
-    desktop.wait_audio_ms(100).await;
-    desktop.ok(&["live", "stop"]).await;
-    desktop.idle().await;
+    desktop.record_once("live", first).await;
     let sent = request.await.unwrap();
     assert_eq!(sent["model"], "gpt-6-luna");
     assert_eq!(sent["reasoning"]["effort"], "none");

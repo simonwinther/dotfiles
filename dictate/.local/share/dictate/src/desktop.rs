@@ -1,5 +1,5 @@
 use crate::config::Config;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{env, path::PathBuf, process::Stdio, sync::OnceLock, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -184,11 +184,17 @@ pub async fn copy(text: &str) -> Result<()> {
     Ok(())
 }
 pub async fn read_clipboard(primary: bool) -> String {
+    try_read_clipboard(primary).await.unwrap_or_default()
+}
+
+async fn try_read_clipboard(primary: bool) -> Result<String> {
     let mut args = vec!["--no-newline", "--type", "text"];
     if primary {
         args.insert(0, "--primary");
     }
-    capture("wl-paste", &args, 500).await.unwrap_or_default()
+    capture("wl-paste", &args, 500)
+        .await
+        .context("Could not read the clipboard")
 }
 
 /// Text that a spoken revision applies to, and the window it came from.
@@ -206,7 +212,7 @@ pub async fn revision_source(c: &Config) -> Result<RevisionSource> {
         .await
         .map_err(|e| anyhow::anyhow!("Revision skipped: {e}"))?;
     if window.terminal {
-        let text = read_clipboard(false).await;
+        let text = try_read_clipboard(false).await?;
         ensure!(
             !text.trim().is_empty(),
             "Copy the text to revise before using it in a terminal"
@@ -230,8 +236,10 @@ async fn copy_from(window: &Window, select_all: bool, wait: Duration) -> Result<
     send_shortcut("CTRL", "C", &window.address).await?;
     let until = tokio::time::Instant::now() + wait;
     loop {
-        let text = read_clipboard(false).await;
-        if !text.is_empty() && text != marker {
+        // Only a confirmed, unchanged marker permits selecting the whole field.
+        let text = try_read_clipboard(false).await?;
+        ensure!(!text.is_empty(), "Could not verify the copied text");
+        if text != marker {
             return Ok(Some(text));
         }
         if tokio::time::Instant::now() >= until {

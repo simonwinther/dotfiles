@@ -511,11 +511,22 @@ pub fn cleanup_request(c: &Config, text: &str) -> Value {
 }
 
 pub fn revise_output(v: &Value) -> Result<String> {
-    let text: String = v["output"]
+    // An incomplete response can contain nonempty partial text.
+    let completed = |item: &Value| {
+        item.get("status")
+            .is_none_or(|status| status == "completed")
+    };
+    ensure!(completed(v), "Revision response did not complete");
+    let messages = v["output"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| item["type"] == "message")
+        .filter(|item| item["type"] == "message");
+    ensure!(
+        messages.clone().all(completed),
+        "Revision message did not complete"
+    );
+    let text: String = messages
         .flat_map(|item| item["content"].as_array().into_iter().flatten())
         .filter(|part| part["type"] == "output_text")
         .filter_map(|part| part["text"].as_str())
@@ -665,6 +676,21 @@ mod tests {
             json!({"output":[{"type":"message","content":[{"type":"refusal","refusal":"no"}]}]});
         assert!(revise_output(&refused).is_err());
         assert!(revise_output(&json!({"output":[]})).is_err());
+    }
+
+    #[test]
+    fn revision_output_rejects_partial_text_even_on_http_success() {
+        let mut response = json!({"output":[{"type":"message","content":[
+            {"type":"output_text","text":"Partial text"}
+        ]}]});
+        for status in ["incomplete", "failed", "cancelled", "queued", "in_progress"] {
+            response["status"] = json!(status);
+            assert!(revise_output(&response).is_err(), "{status}");
+        }
+        response["status"] = json!("completed");
+        assert_eq!(revise_output(&response).unwrap(), "Partial text");
+        response["output"][0]["status"] = json!("incomplete");
+        assert!(revise_output(&response).is_err());
     }
 
     #[test]
