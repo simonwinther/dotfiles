@@ -2,7 +2,7 @@
 //! its filesystem scan succeeds; readers always see a complete old or new set.
 use crate::{
     Options, Result, SortOrder, absolute, detached, executable_path, home, scan_args, scan_files,
-    sorted_paths,
+    sorted_paths, window_start,
 };
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, TransactionBehavior, config::DbConfig, params,
@@ -167,7 +167,7 @@ fn database_path() -> Result<PathBuf> {
     )
 }
 
-fn timestamp() -> i64 {
+pub(super) fn timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -183,6 +183,14 @@ struct Scope {
 struct State {
     revision: i64,
     updated: Option<i64>,
+}
+
+impl State {
+    fn refreshed_since(self, started: i64) -> bool {
+        // A same-millisecond tie or a clock rollback is ambiguous. Scan again.
+        self.updated
+            .is_some_and(|updated| started < updated && updated <= timestamp())
+    }
 }
 
 struct Index {
@@ -485,6 +493,13 @@ impl Index {
         let Some(_lock) = self.lock(scope, wait)? else {
             return Ok(None);
         };
+        // The other helper can commit between the feed's read and this lock.
+        if !wait
+            && let Some(started) = window_start()
+            && self.state(scope)?.refreshed_since(started)
+        {
+            return Ok(Some(serde_json::json!({"already_refreshed": true})));
+        }
         let started = Instant::now();
         // Perform IO before starting a write transaction. A failed scan cannot
         // prune an existing cache, and other scopes can update concurrently.
@@ -709,9 +724,9 @@ fn warning(writer: &mut impl Write, error: &str) -> Result<()> {
     Ok(())
 }
 
-fn start_update(options: &Options) -> Result<Refresh> {
+fn start_update(options: &Options, launch: Option<i64>) -> Result<Refresh> {
     let mut command = Command::new(executable_path()?);
-    scan_args(&mut command, options, "--index-update-if-idle");
+    scan_args(&mut command, options, "--index-update-if-idle", launch);
     // A brief index refresh survives a fast selection/Escape. It has no window
     // and the scope lock coalesces overlapping refreshes from both pickers.
     Ok(Refresh::new(
@@ -733,11 +748,20 @@ fn stream_index(
     let mut state = index.state(&scope)?;
     // Start before streaming the cache: a fast first-page selection can close
     // the reader while the remainder of the cached snapshot is still in flight.
-    let mut update = Some(start_update(options)?);
+    let mut launch = window_start();
+    let mut update = if launch.is_some_and(|started| state.refreshed_since(started)) {
+        None
+    } else {
+        Some(start_update(options, launch)?)
+    };
     if state.updated.is_some() {
         snapshot(&index, &scope, options, writer, b"cached")?;
     }
     message(writer, b"updating")?;
+    if update.is_none() {
+        message(writer, b"ready")?;
+        launch = None;
+    }
     let mut next = Instant::now() + REFRESH_INTERVAL;
     let mut dirty = false;
     loop {
@@ -759,12 +783,22 @@ fn stream_index(
         {
             if let Some(error) = child.take_error() {
                 warning(writer, &error)?;
+                launch = None;
             }
             // Another already-running refresher may have won the scope lock.
             // Check it only after our child exits, avoiding a launch-time race.
             if index.lock(&scope, false)?.is_some() {
                 // Read the last revision before reporting a completed refresh.
                 let final_state = index.state(&scope)?;
+                // Our helper can report busy just before the early scan dies.
+                // Recover once, without retrying a failed scan of our own.
+                if launch
+                    .take()
+                    .is_some_and(|started| !final_state.refreshed_since(started))
+                {
+                    update = Some(start_update(options, None)?);
+                    continue;
+                }
                 if final_state.revision != state.revision {
                     snapshot(&index, &scope, options, writer, b"fresh")?;
                     state = final_state;
@@ -776,7 +810,7 @@ fn stream_index(
         }
         if update.is_none() && Instant::now() >= next {
             message(writer, b"updating")?;
-            update = Some(start_update(options)?);
+            update = Some(start_update(options, None)?);
         }
         // No read transaction remains open while sleeping. Active refreshes use
         // pidfds rather than a timer; the normal idle deadline is the next scan.

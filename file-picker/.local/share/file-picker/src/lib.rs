@@ -754,7 +754,19 @@ fn executable_path() -> Result<PathBuf> {
         .unwrap_or(path))
 }
 
-fn scan_args(command: &mut Command, options: &Options, action: &str) {
+const WINDOW_START: &str = "FILE_PICKER_WINDOW_START_MS";
+
+fn window_start() -> Option<i64> {
+    env::var(WINDOW_START).ok()?.parse().ok()
+}
+
+fn scan_args(command: &mut Command, options: &Options, action: &str, launch: Option<i64>) {
+    // Never reuse the launch time for a timer, Ctrl+R, history or scope change.
+    if let Some(started) = launch {
+        command.env(WINDOW_START, started.to_string());
+    } else {
+        command.env_remove(WINDOW_START);
+    }
     if options.recent {
         command.arg("--recent");
     }
@@ -978,7 +990,7 @@ pub fn prepare_terminal() -> Result<()> {
     ensure_terminal()
 }
 
-fn terminal_request(options: &Options, executable: &Path) -> Command {
+fn terminal_request(options: &Options, executable: &Path, started: i64) -> Command {
     let mut command = Command::new("ghostty");
     command.args([
         "+new-window",
@@ -1006,7 +1018,7 @@ fn terminal_request(options: &Options, executable: &Path) -> Command {
     for name in variables {
         command.args(["-u", name]);
     }
-    command.arg("--");
+    command.arg("--").arg(format!("{WINDOW_START}={started}"));
     for name in variables {
         let value = if name == "FILE_PICKER_EXECUTABLE" {
             Some(executable.as_os_str().to_owned())
@@ -1038,7 +1050,11 @@ fn terminal_request(options: &Options, executable: &Path) -> Command {
     command
 }
 
-fn standalone_terminal(options: &Options, executable: &Path) -> Result<std::process::Child> {
+fn standalone_terminal(
+    options: &Options,
+    executable: &Path,
+    started: i64,
+) -> Result<std::process::Child> {
     // D-Bus arguments must be UTF-8; retain a byte-safe fallback for other roots.
     let mut argument = OsString::from("--command=shell:exec ");
     argument.push(shell_quote(executable.as_os_str()));
@@ -1071,6 +1087,7 @@ fn standalone_terminal(options: &Options, executable: &Path) -> Result<std::proc
             "--background-opacity=1",
         ])
         .arg(argument);
+    command.env(WINDOW_START, started.to_string());
     Ok(detached(&mut command).spawn()?)
 }
 
@@ -1109,10 +1126,16 @@ const TERMINAL_TIMEOUT: Duration = Duration::from_secs(3);
 pub fn window(options: &Options) -> Result<()> {
     let _lock = launch_lock()?;
     let executable = executable_path()?;
-    // Scan while the window opens. The picker's feed joins this refresh
-    // through the scope lock instead of starting its own after startup.
+    // Both helpers may win the scope lock. Only a refresh committed after
+    // this launch can satisfy its initial feed, even on a slow terminal start.
+    let started = index::timestamp();
     let mut refresh = Command::new(&executable);
-    scan_args(&mut refresh, options, "--index-update-if-idle");
+    scan_args(
+        &mut refresh,
+        options,
+        "--index-update-if-idle",
+        Some(started),
+    );
     let _ = detached(&mut refresh).spawn();
     let address = picker_window(options)?;
     let title = picker_name(options);
@@ -1125,7 +1148,7 @@ pub fn window(options: &Options) -> Result<()> {
         ))?;
         return Ok(());
     }
-    let mut request = terminal_request(options, &executable);
+    let mut request = terminal_request(options, &executable, started);
     let utf8 = request
         .get_args()
         .all(|argument| argument.to_str().is_some());
@@ -1143,7 +1166,7 @@ pub fn window(options: &Options) -> Result<()> {
         }
         None
     } else {
-        Some(standalone_terminal(options, &executable)?)
+        Some(standalone_terminal(options, &executable, started)?)
     };
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
@@ -1256,8 +1279,9 @@ mod tests {
         )
         .unwrap();
         let executable = Path::new("/tmp/tool folder/picker");
-        let command = terminal_request(&options, executable);
+        let command = terminal_request(&options, executable, 123);
         let args: Vec<_> = command.get_args().collect();
+        assert!(args.contains(&OsStr::new("FILE_PICKER_WINDOW_START_MS=123")));
         assert_eq!(args[0], "+new-window");
         assert_eq!(args[1], "--class=file.picker");
         assert_eq!(args[2], "--title=pdf-picker");

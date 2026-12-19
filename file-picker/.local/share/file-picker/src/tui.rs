@@ -215,8 +215,12 @@ struct Scan {
 
 impl Scan {
     fn start(options: &Options) -> Result<Self> {
+        Self::spawn(options, None)
+    }
+
+    fn spawn(options: &Options, launch: Option<i64>) -> Result<Self> {
         let mut command = Command::new(executable_path()?);
-        scan_args(&mut command, options, "--index-stream");
+        scan_args(&mut command, options, "--index-stream", launch);
         terminate_with_parent(&mut command);
         let mut child = command
             .stdin(Stdio::null())
@@ -1447,7 +1451,7 @@ impl Drop for PasteMode {
 
 pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<Option<Selection>> {
     // The cached snapshot loads while the desktop palette is detected.
-    let scan = Scan::start(options)?;
+    let scan = Scan::spawn(options, crate::window_start())?;
     let mut picker = Picker::new(options);
     picker.follow(scan);
     ratatui::run(|terminal| {

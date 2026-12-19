@@ -197,6 +197,83 @@ fn cached_cli_reads_work_without_fd_and_removal_never_deletes_a_file() {
 }
 
 #[test]
+fn window_reuses_a_completed_refresh_only_for_its_initial_scope_and_launch() {
+    let fixture = Fixture::new();
+    let first = fixture.write("first.pdf");
+    fixture.run(&["--index-update"]);
+    let status: serde_json::Value =
+        serde_json::from_slice(&fixture.run(&["--index-status"]).stdout).unwrap();
+    let updated = status["scopes"][0]["updated_unix_ms"].as_i64().unwrap();
+    let launch = "FILE_PICKER_WINDOW_START_MS";
+    let bin = fixture.temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let walks = bin.join("walks");
+    script(
+        &bin.join("fd"),
+        "echo scan >> \"$WALKS\"\nexec \"$REAL_FD\" \"$@\"",
+    );
+    let window = || {
+        let mut command = fixture.command();
+        command
+            .env(launch, (updated - 1).to_string())
+            .env("PATH", &bin)
+            .env("WALKS", &walks)
+            .env("REAL_FD", program("fd"));
+        command
+    };
+    let feed = Feed::command(window());
+    assert_eq!(feed.until(b"cached"), [first.as_os_str().as_bytes()]);
+    feed.until(b"ready");
+    drop(feed);
+    // The second helper may also reach the scope lock after the first commits.
+    assert!(
+        window()
+            .arg("--index-update-if-idle")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!walks.exists());
+
+    let mut pdf = window();
+    pdf.arg("--pdf");
+    let feed = Feed::command(pdf);
+    assert_eq!(feed.until(b"fresh"), [first.as_os_str().as_bytes()]);
+    feed.until(b"ready");
+    drop(feed);
+
+    // Even a new launch in the same millisecond must discover new files.
+    fixture.write("new.txt");
+    let mut next = window();
+    next.env(launch, updated.to_string());
+    let feed = Feed::command(next);
+    assert_eq!(feed.until(b"fresh").len(), 2);
+    feed.until(b"ready");
+    drop(feed);
+    assert!(window().arg("--index-update").status().unwrap().success());
+    assert_eq!(fs::read_to_string(walks).unwrap(), "scan\nscan\nscan\n");
+}
+
+#[test]
+fn window_retries_if_a_busy_updater_exits_without_committing() {
+    let fixture = Fixture::new();
+    let file = fixture.write("found.txt");
+    let helper = fixture.temp.path().join("updater");
+    script(
+        &helper,
+        "if [ -n \"${FILE_PICKER_WINDOW_START_MS:-}\" ]; then exit 0; fi\nexec \"$REAL_PICKER\" \"$@\"",
+    );
+    let mut command = fixture.command();
+    command
+        .env("FILE_PICKER_EXECUTABLE", helper)
+        .env("FILE_PICKER_WINDOW_START_MS", "1")
+        .env("REAL_PICKER", env!("CARGO_BIN_EXE_file-picker-native"));
+    let feed = Feed::command(command);
+    assert_eq!(feed.until(b"fresh"), [file.as_os_str().as_bytes()]);
+    feed.until(b"ready");
+}
+
+#[test]
 fn feed_shows_cache_then_applies_external_updates_removals_and_clear() {
     let fixture = Fixture::new();
     let old = fixture.write("old.txt");
