@@ -734,7 +734,7 @@ def theme(args):
             # Keep a wallpaper the user picked from this theme; otherwise use the theme's first one.
             backgrounds = theme_backgrounds(name)
             if backgrounds:
-                current = expand(state().get("wallpaper", "")).resolve()
+                current = expand(default_wallpaper(state())).resolve()
                 wallpaper(["set", str(current if current in backgrounds else backgrounds[0])])
     elif action == "generate":
         image_args = [x for x in args[1:] if not x.startswith("--")]
@@ -823,32 +823,60 @@ def apply_wallpaper(command, image, output, duration):
     raise ValueError(f"The wallpaper renderer did not display: {image}")
 
 
+def default_wallpaper(value):
+    # Older per-output selections also overwrote the top-level wallpaper.
+    saved = value.get("wallpapers", {}).get("*") or value.get("wallpaper")
+    if saved:
+        return saved
+    background = STATE / "background"
+    if background.is_symlink():
+        return str(background.resolve())
+    return settings().get("defaultWallpaper", "")
+
+
 def wallpaper(args):
     action = args[0] if args else "current"
-    value = state()
     if action == "current":
-        print(value.get("wallpaper", settings().get("defaultWallpaper", "")))
+        print(default_wallpaper(state()))
         return
     if action == "grid":
-        if bar_config.open_panel(RUNTIME, "wallpapers", value):
+        if bar_config.open_panel(RUNTIME, "wallpapers", state()):
             return
         os.execvp("background-grid", ["background-grid"])
-    choices = sorted(p for d in settings().get("wallpaperDirectories", [str(DATA / "wallpapers")])
-                     for p in expand(d).rglob("*") if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".avif"})
+    # Share background-grid's lock order. Release state.lock during rendering.
+    with state_lock("wallpaper"):
+        update_wallpaper(action, args, state())
+
+
+def update_wallpaper(action, args, value):
+    overrides = {}
     if action == "next":
+        choices = sorted(p for d in settings().get("wallpaperDirectories", [str(DATA / "wallpapers")])
+                         for p in expand(d).rglob("*") if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".avif"})
         if not choices:
             raise ValueError("No wallpapers found")
-        current = expand(value.get("wallpaper", ""))
-        image = choices[(choices.index(current) + 1) % len(choices)] if current in choices else choices[0]
+        current = expand(default_wallpaper(value)).resolve()
+        index = next((i for i, choice in enumerate(choices) if choice.resolve() == current), -1)
+        image = choices[(index + 1) % len(choices)]
     elif action == "restore":
-        image = expand(value.get("wallpaper", settings().get("defaultWallpaper", "")))
+        image = expand(default_wallpaper(value))
+        for name, path in value.get("wallpapers", {}).items():
+            saved = expand(path)
+            if name != "*" and saved.is_file():
+                overrides[name] = saved
     elif action == "set" and len(args) >= 2:
         image = expand(args[1]).resolve()
     else:
         raise ValueError("wallpaper: current, grid, next, restore, or set IMAGE [OUTPUT]")
-    if not image.is_file():
+    has_image = image.is_file()
+    if not has_image and not overrides:
         raise ValueError(f"Wallpaper is missing: {image}")
     output = args[2] if action == "set" and len(args) > 2 else None
+    if output in ("", "*"):
+        raise ValueError("Omit OUTPUT to select all outputs")
+    background = STATE / "background"
+    if background.exists() and not background.is_symlink():
+        raise ValueError(f"Refusing to replace a file with a link: {background}")
     if run(["awww", "query"], check=False, capture=True).returncode:
         managed = run(["systemctl", "--user", "start", "desktop-awww.service"], check=False, capture=True)
         if managed.returncode:
@@ -864,16 +892,26 @@ def wallpaper(args):
                "--transition-duration", str(transition['duration']), "--transition-fps", str(transition['fps']), "--transition-step", str(transition['step'])]
     if output:
         command += ["--outputs", output]
-    apply_wallpaper(command, image, output, transition['duration'])
-    with state_lock():
-        value = state(); value["wallpaper"] = str(image)
-        value.setdefault("wallpapers", {})[output or "*"] = str(image)
-        save_state(value)
-        atomic_link(STATE / "background", image.resolve())
+    if has_image:
+        apply_wallpaper(command, image, output, transition['duration'])
     if action == "restore":
-        for monitor, saved in value.get("wallpapers", {}).items():
-            if monitor != "*" and expand(saved).is_file():
-                run(["awww", "img", "--outputs", monitor, "--transition-type", "none", saved], check=False)
+        # A restore repairs the link without rewriting saved choices, including
+        # overrides for monitors that are currently disconnected.
+        if has_image:
+            atomic_link(background, image.resolve())
+        for monitor, saved in overrides.items():
+            run(["awww", "img", "--outputs", monitor, "--transition-type", "none", saved], check=False)
+        return
+    with state_lock():
+        value = state()
+        if output:
+            value.setdefault("wallpapers", {})[output] = str(image)
+        else:
+            value["wallpaper"] = str(image)
+            value["wallpapers"] = {"*": str(image)}
+        save_state(value)
+        if not output:
+            atomic_link(background, image.resolve())
 
 
 def cwd():
