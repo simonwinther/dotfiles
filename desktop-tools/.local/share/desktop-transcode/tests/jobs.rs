@@ -203,7 +203,7 @@ fn output_is_invisible_until_complete_then_copied_and_notified() {
     );
     assert_eq!(
         fs::read_to_string(fixture.path("clipboard")).unwrap(),
-        format!("file://{}\n", fixture.path("input file-low.jpg").display())
+        format!("file://{}/input%20file-low.jpg\r\n", fixture.root.display())
     );
     assert!(
         fs::read_to_string(fixture.path("notices"))

@@ -3,7 +3,7 @@ mod output;
 
 use anyhow::{Context, Result, bail, ensure};
 use job::Cancellation;
-use output::TemporaryOutput;
+use output::{TemporaryOutput, file_uri};
 use std::{
     ffi::OsString,
     fs,
@@ -172,11 +172,10 @@ fn transcode(cancel: &Cancellation, args: &[OsString]) -> Result<()> {
     temporary.publish(&output, cancel)?;
     drop(temporary);
 
-    let uri = format!("file://{}\n", output.display());
     cancel
         .run(
             Command::new("wl-copy").args(["--type", "text/uri-list"]),
-            Some(uri.as_bytes()),
+            Some(&file_uri(&output)),
             Some(Duration::from_secs(5)),
         )
         .with_context(|| {

@@ -8,6 +8,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// One text/uri-list record, preserving the original Unix filename bytes.
+pub fn file_uri(path: &Path) -> Vec<u8> {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut uri = b"file://".to_vec();
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            uri.push(byte);
+        } else {
+            uri.extend_from_slice(&[b'%', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]);
+        }
+    }
+    uri.extend_from_slice(b"\r\n");
+    uri
+}
+
 pub struct TemporaryOutput {
     directory: PathBuf,
     pub path: PathBuf,
@@ -75,4 +90,15 @@ impl Drop for TemporaryOutput {
             eprintln!("Could not clean up {}: {error}", self.directory.display());
         }
     }
+}
+
+#[test]
+fn file_uri_escapes_delimiters_and_non_utf8_bytes() {
+    let path = Path::new(std::ffi::OsStr::from_bytes(
+        b"/tmp/a b/\xc3\xb8#?%23\n\xff-low.jpg",
+    ));
+    assert_eq!(
+        file_uri(path),
+        b"file:///tmp/a%20b/%C3%B8%23%3F%2523%0A%FF-low.jpg\r\n"
+    );
 }
