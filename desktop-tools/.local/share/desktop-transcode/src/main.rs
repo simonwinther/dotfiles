@@ -12,13 +12,14 @@ use std::{
     time::Duration,
 };
 
-fn encoder(
+fn encoder_commands(
     kind: &str,
     input: &Path,
     format: &str,
     resolution: &str,
     output: &Path,
-) -> Result<Command> {
+) -> Result<Vec<Command>> {
+    let mut commands = Vec::new();
     let mut command;
     match kind {
         "picture" => {
@@ -33,7 +34,7 @@ fn encoder(
                 "Invalid picture format: {format}"
             );
             command = Command::new("magick");
-            command.arg(input).args(["-resize", resize]);
+            command.arg(input).args(["-auto-orient", "-resize", resize]);
             if format == "jpg" {
                 command.args(["-quality", "85", "-strip"]);
             } else {
@@ -64,9 +65,24 @@ fn encoder(
             command = Command::new("ffmpeg");
             command.args(["-nostdin", "-n", "-i"]).arg(input);
             if format == "gif" {
-                command.arg("-vf").arg(format!(
-                    "fps=10,{scale}:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
-                ));
+                // A global palette is ready only at EOF. Re-read the video
+                // instead of retaining the scaled frames until then.
+                let palette = output.with_file_name("palette.png");
+                let filter = format!("fps=10,{scale}:flags=lanczos");
+                let mut generate = Command::new("ffmpeg");
+                generate
+                    .args(["-nostdin", "-n", "-i"])
+                    .arg(input)
+                    .arg("-vf")
+                    .arg(format!("{filter},palettegen"))
+                    .args(["-frames:v", "1", "-update", "1"])
+                    .arg(&palette);
+                commands.push(generate);
+                command
+                    .arg("-i")
+                    .arg(&palette)
+                    .arg("-filter_complex")
+                    .arg(format!("[0:v]{filter}[s];[s][1:v]paletteuse"));
             } else if resolution == "4k" {
                 command.args([
                     "-vf", scale, "-c:v", "libx265", "-preset", "slow", "-crf", "24", "-c:a",
@@ -82,7 +98,8 @@ fn encoder(
         _ => bail!("Invalid media type: {kind}"),
     }
     command.arg(output);
-    Ok(command)
+    commands.push(command);
+    Ok(commands)
 }
 
 fn destination(input: &Path, format: &str, resolution: &str) -> Result<PathBuf> {
@@ -118,7 +135,7 @@ fn transcode(cancel: &Cancellation, args: &[OsString]) -> Result<()> {
     let input = fs::canonicalize(&supplied).context("Could not resolve input file")?;
     ensure!(input.is_file(), "Input is not a regular file");
     // Validate all choices before deriving a path from them or creating files.
-    encoder(kind, &input, format, resolution, Path::new("unused"))?;
+    encoder_commands(kind, &input, format, resolution, Path::new("unused"))?;
     // Keep the selected filename/location when input is a symlink or alias.
     let supplied_output = destination(&supplied, format, resolution)?;
     let parent = supplied_output
@@ -148,11 +165,9 @@ fn transcode(cancel: &Cancellation, args: &[OsString]) -> Result<()> {
             ),
         );
     }
-    cancel.run(
-        &mut encoder(kind, &input, format, resolution, &temporary.path)?,
-        None,
-        None,
-    )?;
+    for mut command in encoder_commands(kind, &input, format, resolution, &temporary.path)? {
+        cancel.run(&mut command, None, None)?;
+    }
     cancel.check()?;
     temporary.publish(&output, cancel)?;
     drop(temporary);

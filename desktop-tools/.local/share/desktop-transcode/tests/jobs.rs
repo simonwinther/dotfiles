@@ -362,6 +362,52 @@ while :; do sleep 0.02; done
 }
 
 #[test]
+fn gif_generates_a_private_palette_before_encoding_and_cleans_up_on_failure() {
+    for failure in ["none", "palette", "encode"] {
+        let fixture = Fixture::new();
+        fixture.encoder(
+            r#"
+out="${@: -1}"
+if [[ "$out" == */palette.png ]]; then
+  [[ "$*" == *"fps=10,scale=-2:720:flags=lanczos,palettegen"* ]]
+  echo palette >> "$RUN/calls"
+  echo palette > "$out"
+  [[ $FAIL != palette ]]
+else
+  [[ "$*" == *"${out%/*}/palette.png"* ]]
+  [[ -s "${out%/*}/palette.png" ]]
+  echo encode >> "$RUN/calls"
+  echo gif > "$out"
+  [[ $FAIL != encode ]]
+fi
+"#,
+        );
+        let output = fixture
+            .command("video", "gif", "720p")
+            .env("FAIL", failure)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), failure == "none");
+        assert_eq!(
+            fs::read_to_string(fixture.path("calls")).unwrap(),
+            if failure == "palette" {
+                "palette\n"
+            } else {
+                "palette\nencode\n"
+            }
+        );
+        assert_eq!(
+            fixture.path("input file-720p.gif").exists(),
+            failure == "none"
+        );
+        if failure != "none" {
+            fixture.assert_no_success();
+        }
+        fixture.assert_clean();
+    }
+}
+
+#[test]
 fn codec_options_and_literal_input_names_are_preserved() {
     for (kind, format, resolution, expected) in [
         ("picture", "jpg", "high", "3160x>"),
@@ -372,7 +418,7 @@ fn codec_options_and_literal_input_names_are_preserved() {
             "video",
             "gif",
             "720p",
-            "fps=10,scale=-2:720:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            "[0:v]fps=10,scale=-2:720:flags=lanczos[s];[s][1:v]paletteuse",
         ),
     ] {
         let fixture = Fixture::new();
@@ -388,6 +434,11 @@ fn codec_options_and_literal_input_names_are_preserved() {
             .map(|bytes| String::from_utf8_lossy(bytes))
             .collect();
         assert!(arguments.iter().any(|arg| arg == expected));
+        if kind == "picture" {
+            let position = |option: &str| arguments.iter().position(|arg| arg == option).unwrap();
+            assert!(position("-auto-orient") < position("-resize"));
+            assert!(position("-resize") < position("-strip"));
+        }
         assert!(
             arguments
                 .iter()
