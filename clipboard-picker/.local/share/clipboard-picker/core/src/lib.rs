@@ -287,6 +287,8 @@ pub struct Payload {
     pub bytes: Vec<u8>,
 }
 
+const MAX_SELECTION_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn prepare_batch(items: &[Item]) -> Result<Vec<Payload>> {
     let mut total = 0;
     let mut payloads = Vec::new();
@@ -294,12 +296,37 @@ pub fn prepare_batch(items: &[Item]) -> Result<Vec<Payload>> {
         let payload = item.payload()?;
         total += payload.bytes.len();
         ensure!(
-            total <= 256 * 1024 * 1024,
+            total <= MAX_SELECTION_BYTES,
             "Selection exceeds 256 MiB; paste a smaller batch"
         );
         payloads.push(payload);
     }
     Ok(payloads)
+}
+
+/// Read each saved text in selection order. The displayed preview may be truncated.
+pub fn joined_text(items: &[Item]) -> Result<Payload> {
+    let mut bytes = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let payload = item.payload()?;
+        ensure!(
+            payload.mime.starts_with("text/"),
+            "Select only text to combine"
+        );
+        let text = String::from_utf8_lossy(&payload.bytes);
+        ensure!(
+            bytes.len() + usize::from(index > 0) + text.len() <= MAX_SELECTION_BYTES,
+            "Selection exceeds 256 MiB; copy a smaller batch"
+        );
+        if index > 0 {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(text.as_bytes());
+    }
+    Ok(Payload {
+        mime: "text/plain;charset=utf-8".into(),
+        bytes,
+    })
 }
 
 pub fn copy(payload: &Payload) -> Result<()> {
@@ -573,8 +600,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(item.payload().unwrap().bytes, bytes);
+        let second = Item {
+            preview: "  another æ\n".into(),
+            preview_type: "text".into(),
+            ..Default::default()
+        };
+        let selection = [second, item.clone()];
+        let combined = joined_text(&selection).unwrap();
+        assert_eq!(combined.mime, "text/plain;charset=utf-8");
+        assert_eq!(
+            combined.bytes,
+            ["  another æ\n\n".as_bytes(), &bytes].concat()
+        );
         std::fs::remove_file(path).unwrap();
         assert!(item.payload().is_err());
+        assert!(joined_text(&selection).is_err());
     }
 
     #[test]

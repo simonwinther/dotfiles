@@ -1,7 +1,7 @@
 mod thumbs;
 
 use anyhow::{Context, Result, bail, ensure};
-use clipboard_picker::{Hyprland, Item, Payload};
+use clipboard_picker::{Hyprland, Item};
 use gtk::{gdk, glib, prelude::*};
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 use std::{
@@ -667,15 +667,7 @@ impl Ui {
             } else if items.len() == 1 {
                 clipboard_picker::activate(&items[0], "copy")
             } else if items.iter().all(|i| !i.image() && i.preview_type == "text") {
-                clipboard_picker::copy(&Payload {
-                    mime: "text/plain;charset=utf-8".into(),
-                    bytes: items
-                        .iter()
-                        .map(|i| i.preview.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        .into_bytes(),
-                })
+                clipboard_picker::copy(&clipboard_picker::joined_text(&items)?)
             } else {
                 bail!("For mixed text and images, use Paste")
             }
