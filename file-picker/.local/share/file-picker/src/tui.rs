@@ -316,6 +316,7 @@ struct Picker {
     updating: bool,
     scan: Option<Scan>,
     query: String,
+    matching: bool,
     cursor: usize,
     selected: usize,
     offset: usize,
@@ -383,6 +384,7 @@ impl Picker {
             updating: false,
             scan: None,
             query: String::new(),
+            matching: false,
             cursor: 0,
             selected: 0,
             offset: 0,
@@ -599,8 +601,8 @@ impl Picker {
     fn receive(&mut self, update: Update) {
         match update {
             Update::Snapshot(mut next, complete) => {
-                // A partial page must never replace an already complete list.
-                if !complete && self.complete {
+                // A partial page cannot establish whether a selected file disappeared.
+                if !complete && (self.complete || (self.loaded && self.pending.is_some())) {
                     return;
                 }
                 next.pattern.reparse(
@@ -631,37 +633,47 @@ impl Picker {
         let next = self.replacement.take().unwrap();
         // The top row follows the newest match, so files changed since the
         // cached snapshot appear under the cursor. A moved cursor, or a queued
-        // action, keeps the file the user actually saw.
+        // action, keeps the file the user actually saw. While a new query is
+        // matching, Enter requests its first result.
         let selected = if self.focus.is_some() {
             self.focus.clone()
-        } else if self.selected == 0 && self.pending.is_none() {
+        } else if self.selected == 0 && (self.pending.is_none() || self.matching) {
             None
         } else {
             self.current_path()
         };
         let snapshot = next.snapshot();
-        let position = selected.and_then(|path| {
+        let position = selected.as_ref().and_then(|path| {
             snapshot
                 .matched_items(..)
-                .position(|item| item.data.path == path)
+                .position(|item| &item.data.path == path)
         });
         self.selected = position.unwrap_or(0);
         if position.is_some() || self.replacement_complete {
             self.focus = None;
         }
-        if !self.marked.is_empty() {
+        let lost_selection = if self.marked.is_empty() {
+            self.replacement_complete && selected.is_some() && position.is_none()
+        } else {
+            let marked = self.marked.len();
             let present: std::collections::HashSet<_> = (0..snapshot.item_count())
                 .filter_map(|i| snapshot.get_item(i).map(|item| &item.data.path))
                 .collect();
             self.marked.retain(|path| present.contains(path));
+            self.marked.len() != marked
+        };
+        if lost_selection && self.pending.take().is_some() {
+            self.error = Some("Selection changed during refresh. Please select again.".into());
         }
         self.matcher = *next;
+        self.matching = false;
         self.loaded = true;
         self.complete = self.replacement_complete;
         true
     }
 
     fn update_query(&mut self) {
+        self.matching = true;
         self.matcher.pattern.reparse(
             0,
             &self.query,
@@ -695,7 +707,16 @@ impl Picker {
     }
 
     fn selection_ready(&self) -> bool {
-        self.loaded && self.replacement.is_none() && (self.complete || self.query.is_empty())
+        self.loaded
+            && self.focus.is_none()
+            && self.replacement.is_none()
+            && (self.complete || self.query.is_empty())
+    }
+
+    fn tick_matcher(&mut self, timeout: u64) -> nucleo::Status {
+        let status = self.matcher.tick(timeout);
+        self.matching = status.running;
+        status
     }
 
     fn move_by(&mut self, delta: isize) {
@@ -1480,7 +1501,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
             redraw |= picker.replace_if_ready();
             // Freeze the snapshot while jump labels refer to the visible rows.
             let running = if picker.jump.is_none() {
-                let status = picker.matcher.tick(1);
+                let status = picker.tick_matcher(1);
                 redraw |= status.changed;
                 status.running
             } else {
@@ -1600,7 +1621,16 @@ mod tests {
 
     fn settle(picker: &mut Picker) {
         let start = Instant::now();
-        while picker.matcher.tick(10).running {
+        while picker.tick_matcher(10).running {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn refresh_files(picker: &mut Picker, paths: &[PathBuf], complete: bool) {
+        picker.receive(Update::Snapshot(Box::new(fixture(paths).matcher), complete));
+        let start = Instant::now();
+        while !picker.replace_if_ready() {
             assert!(start.elapsed() < Duration::from_secs(3));
             thread::sleep(Duration::from_millis(1));
         }
@@ -2129,6 +2159,60 @@ mod tests {
         accepted.pending = Some(Choice::Default);
         refresh(&mut accepted);
         assert_eq!(accepted.current_path(), Some(old));
+        assert!(accepted.pending.is_some());
+    }
+
+    #[test]
+    fn refresh_cancels_an_accepted_file_that_disappeared() {
+        let files = [PathBuf::from("/a.pdf"), PathBuf::from("/b.pdf")];
+        let mut picker = fixture(&files);
+        picker.options.pdf = true;
+        picker.key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        refresh_files(&mut picker, &files[1..], true);
+        assert!(picker.pending.is_none());
+        assert!(picker.error.is_some());
+        assert_eq!(picker.current_path(), Some(files[1].clone()));
+        picker.key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        let choice = picker.pending.take().unwrap();
+        assert_eq!(picker.choose(choice).unwrap().paths, files[1..]);
+    }
+
+    #[test]
+    fn refresh_cancels_incomplete_batches_but_ignores_an_unmarked_cursor() {
+        let files = ["/a", "/b", "/c"].map(PathBuf::from);
+        for count in 1..=2 {
+            let mut picker = fixture(&files);
+            for _ in 0..count {
+                picker.toggle(false);
+            }
+            picker
+                .key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL))
+                .unwrap();
+            refresh_files(&mut picker, &files[1..], true);
+            assert!(picker.pending.is_none());
+            assert_eq!(picker.marked, files[1..count]);
+        }
+
+        let mut picker = fixture(&files);
+        picker.toggle(false);
+        picker.key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        refresh_files(&mut picker, &files[..1], true);
+        let choice = picker.pending.take().unwrap();
+        assert_eq!(picker.choose(choice).unwrap().paths, files[..1]);
+    }
+
+    #[test]
+    fn replay_waits_for_the_accepted_path_beyond_the_first_page() {
+        let files = ["/a.pdf", "/b.pdf"].map(PathBuf::from);
+        let mut picker = Picker::new(&Options::parse([]).unwrap());
+        picker.focus = Some(files[1].clone());
+        picker.key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        refresh_files(&mut picker, &files[..1], false);
+        assert!(!picker.selection_ready());
+        refresh_files(&mut picker, &files, true);
+        assert!(picker.selection_ready());
+        let choice = picker.pending.take().unwrap();
+        assert_eq!(picker.choose(choice).unwrap().paths, files[1..]);
     }
 
     #[test]
@@ -2196,6 +2280,7 @@ mod tests {
         assert_eq!(picker.count(), 128);
         assert!(picker.selection_ready());
         picker.insert("needle");
+        picker.key(KeyEvent::from(KeyCode::Enter)).unwrap();
         assert!(!picker.selection_ready());
         writer.write_all(b"/tmp/needle.pdf\0\0").unwrap();
         drop(writer);
@@ -2210,6 +2295,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(picker.selection_ready());
+        assert!(picker.pending.is_some());
         assert_eq!(
             picker.current_path(),
             Some(PathBuf::from("/tmp/needle.pdf"))
