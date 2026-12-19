@@ -589,7 +589,9 @@ def _cached_theme(generation, key):
     import hashlib
     try:
         manifest = read_json(generation / ".generation.json")
-        return (manifest.get("key") == key and bool(manifest.get("files"))
+        return (manifest.get("key") == key
+                and isinstance(manifest.get("directories"), list)
+                and isinstance(manifest.get("files"), dict) and bool(manifest["files"])
                 and all((generation / path).is_dir() and not (generation / path).is_symlink()
                         for path in manifest["directories"])
                 and all(not (generation / path).is_symlink()
@@ -874,9 +876,9 @@ def update_wallpaper(action, args, value):
     output = args[2] if action == "set" and len(args) > 2 else None
     if output in ("", "*"):
         raise ValueError("Omit OUTPUT to select all outputs")
-    background = STATE / "background"
-    if background.exists() and not background.is_symlink():
-        raise ValueError(f"Refusing to replace a file with a link: {background}")
+    background_link = STATE / "background"
+    if background_link.exists() and not background_link.is_symlink():
+        raise ValueError(f"Refusing to replace a file with a link: {background_link}")
     if run(["awww", "query"], check=False, capture=True).returncode:
         managed = run(["systemctl", "--user", "start", "desktop-awww.service"], check=False, capture=True)
         if managed.returncode:
@@ -898,7 +900,7 @@ def update_wallpaper(action, args, value):
         # A restore repairs the link without rewriting saved choices, including
         # overrides for monitors that are currently disconnected.
         if has_image:
-            atomic_link(background, image.resolve())
+            atomic_link(background_link, image.resolve())
         for monitor, saved in overrides.items():
             run(["awww", "img", "--outputs", monitor, "--transition-type", "none", saved], check=False)
         return
@@ -911,7 +913,7 @@ def update_wallpaper(action, args, value):
             value["wallpapers"] = {"*": str(image)}
         save_state(value)
         if not output:
-            atomic_link(background, image.resolve())
+            atomic_link(background_link, image.resolve())
 
 
 def cwd():
@@ -1206,10 +1208,24 @@ def display_power(value, *, check=True):
     return run(["hyprctl", "eval", f'hl.dispatch(hl.dsp.dpms({{ action = "{value}" }}))'], check=check)
 
 
+@contextlib.contextmanager
+def optional_lock_step(description):
+    # Leaving the managed locker early would terminate it before unlock.
+    try:
+        yield
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"desktopctl: {description} failed ({type(error).__name__})", file=sys.stderr)
+
+
+def lock_lighting(power, keyboard):
+    with optional_lock_step(f"display power {power}"):
+        display_power(power, check=False)
+    with optional_lock_step(f"keyboard backlight {keyboard}"), contextlib.suppress(ValueError):
+        brightness(["keyboard", keyboard])
+
+
 def wake():
-    display_power("on", check=False)
-    with contextlib.suppress(ValueError, subprocess.CalledProcessError):
-        brightness(["keyboard", "restore"])
+    lock_lighting("on", "restore")
 
 
 def lock(args):
@@ -1234,7 +1250,8 @@ def lock_worker(args):
         import shutil
         if shutil.which("1password"):
             background(["1password", "--lock"], operation="control")
-        run(["hyprctl", "switchxkblayout", "all", "0"], check=False)
+        with optional_lock_step("keyboard layout"):
+            run(["hyprctl", "switchxkblayout", "all", "0"], check=False)
         source = lock_config()
         target = RUNTIME / "hyprlock.conf"; atomic_write(target, source)
         with managed(["hyprlock", "--config", str(target)], operation="lock") as child:
@@ -1242,9 +1259,7 @@ def lock_worker(args):
                 if "--only" not in args:
                     time.sleep(3)
                     if child.poll() is None:
-                        display_power("off", check=False)
-                        with contextlib.suppress(ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                            brightness(["keyboard", "off"])
+                        lock_lighting("off", "off")
                 result = child.wait()
             finally:
                 wake()
@@ -2049,8 +2064,14 @@ def session(args):
     import shutil
     if shutil.which("uwsm"):
         run(["uwsm", "finalize", *names], check=False)
-    prepare_theme()
-    integrate()
+    # Re-entry can reuse an active session target. Refresh both pieces here,
+    # but let independent services start even if one of them is unavailable.
+    for label, prepare in (("theme", prepare_theme), ("integration", integrate)):
+        try:
+            prepare()
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            # Private settings may appear in parser errors.
+            print(f"desktopctl: session {label} failed ({type(error).__name__})", file=sys.stderr)
     flags = STATE / "toggles/hypr/internal-display.conf"
     if flags.is_file() and shutil.which("hyprctl"):
         monitors = json.loads(run(["hyprctl", "-j", "monitors", "all"], capture=True).stdout)
