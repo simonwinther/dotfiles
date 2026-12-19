@@ -1,5 +1,11 @@
 #!/usr/bin/env sh
 tools="${XDG_DATA_HOME:-$HOME/.local/share}/desktop-tools"
+media="${XDG_CACHE_HOME:-$HOME/.cache}/desktop-media/bin/desktop-media-native"
+if [ -x "$media" ] && [ -f "$tools/media-keys.sh" ]; then
+    # shellcheck source-path=SCRIPTDIR
+    # shellcheck source=../share/desktop-tools/media-keys.sh
+    . "$tools/media-keys.sh"
+fi
 # Trees stowed before the entry point existed run the script directly.
 [ -f "$tools/desktopctl-entry.py" ] || exec python3 "$tools/desktopctl.py" "$@"
 exec python3 "$tools/desktopctl-entry.py" "$@"

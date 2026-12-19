@@ -1,3 +1,11 @@
+# Multimedia keys
+
+The NixOS package builds the short-lived Rust helper for repeated volume and
+brightness adjustments. On other distributions, `desktop-media-build --check`
+builds and tests it in XDG cache. The portable launcher keeps using Python
+when the helper or GNU coreutils `timeout` is unavailable. The same keybindings
+and `desktopctl` commands work in both cases.
+
 # Desktop transcoding
 
 `desktopctl transcode [--path path] [input] [format] [resolution]` keeps the
