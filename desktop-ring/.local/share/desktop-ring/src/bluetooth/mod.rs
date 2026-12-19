@@ -2,7 +2,14 @@ use crate::core::Event;
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::mpsc;
 use zbus::{
     Connection, MatchRule, MessageStream, Proxy,
@@ -143,7 +150,18 @@ pub async fn act(
     }
     Ok(())
 }
+async fn queue_refresh(tx: &mpsc::Sender<Event>, pending: Option<&AtomicBool>) -> Result<()> {
+    // One queued refresh covers every signal before discovery starts.
+    if pending.is_none_or(|flag| !flag.swap(true, Ordering::Relaxed)) {
+        tx.send(Event::Bluetooth).await?;
+    }
+    Ok(())
+}
 pub async fn watch(tx: mpsc::Sender<Event>) {
+    watch_signals(tx, None).await;
+}
+
+pub(crate) async fn watch_signals(tx: mpsc::Sender<Event>, pending: Option<Arc<AtomicBool>>) {
     let mut backoff = 1;
     loop {
         let result: Result<()> = async {
@@ -161,13 +179,12 @@ pub async fn watch(tx: mpsc::Sender<Event>) {
                 .build();
             let mut signals = MessageStream::for_match_rule(bluez, &connection, Some(64)).await?;
             let mut owners = MessageStream::for_match_rule(owner, &connection, Some(8)).await?;
-            tx.send(Event::Bluetooth).await?;
             loop {
+                queue_refresh(&tx, pending.as_deref()).await?;
                 tokio::select! {
                     msg=signals.next()=>{msg.context("BlueZ signal stream closed")??;},
                     msg=owners.next()=>{msg.context("D-Bus owner stream closed")??;},
                 }
-                tx.send(Event::Bluetooth).await?;
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
@@ -209,5 +226,30 @@ pub async fn resume_watch(tx: mpsc::Sender<Event>) {
         eprintln!("resume: {result:?}; reconnect in {backoff}s");
         tokio::time::sleep(Duration::from_secs(backoff)).await;
         backoff = (backoff * 2).min(30);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn signal_bursts_leave_one_refresh_per_discovery_and_preserve_resume_order() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let pending = AtomicBool::new(false);
+        for _ in 0..40 {
+            queue_refresh(&tx, Some(&pending)).await.unwrap();
+        }
+        tx.send(Event::Resume).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Bluetooth)));
+        assert_eq!(rx.len(), 1);
+        pending.store(false, Ordering::Relaxed);
+        // A second burst during discovery must schedule exactly one follow-up.
+        for _ in 0..40 {
+            queue_refresh(&tx, Some(&pending)).await.unwrap();
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::Resume)));
+        assert!(matches!(rx.try_recv(), Ok(Event::Bluetooth)));
+        assert!(rx.is_empty());
     }
 }

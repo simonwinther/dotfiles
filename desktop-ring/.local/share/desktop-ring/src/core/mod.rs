@@ -9,7 +9,14 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -418,8 +425,12 @@ pub async fn daemon(config: config::Config) -> Result<()> {
     if config.monitors || config.power {
         tokio::spawn(bluetooth::resume_watch(tx.clone()));
     }
+    let bluetooth_pending = Arc::new(AtomicBool::new(false));
     if config.bluetooth {
-        tokio::spawn(bluetooth::watch(tx.clone()));
+        tokio::spawn(bluetooth::watch_signals(
+            tx.clone(),
+            Some(bluetooth_pending.clone()),
+        ));
     }
     let accept_tx = tx.clone();
     tokio::spawn(async move {
@@ -460,7 +471,11 @@ pub async fn daemon(config: config::Config) -> Result<()> {
                     Some(event)=rx.recv()=>{
                         match event {
                             Event::Displays=>{if manager.config.monitors{if let Err(e)=manager.displays().await {manager.state.displays.diagnostic=Some(e.to_string());eprintln!("displays: {e}");}wallpaper.schedule();}},
-                            Event::Bluetooth=>{if manager.config.bluetooth{manager.bluetooth().await;}},
+                            Event::Bluetooth=>{
+                                // Keep signals arriving during discovery pending for the next snapshot.
+                                bluetooth_pending.store(false, Ordering::Relaxed);
+                                if manager.config.bluetooth{manager.bluetooth().await;}
+                            },
                             Event::Resume=>{
                                 manager.rejected=None;
                                 if manager.config.monitors{let _=manager.displays().await;wallpaper.schedule();}
