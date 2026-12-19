@@ -32,6 +32,12 @@ pub const NAMES: &[&str] = &[
 ];
 const URI_PATH: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC.remove(b'/');
 
+const RANKED_PROVIDERS: [&str; 4] = ["desktopapplications", "providerlist", "bluetooth", "menus"];
+
+fn uses_ranking(provider: &str) -> bool {
+    RANKED_PROVIDERS.contains(&provider) || provider.starts_with("menus:")
+}
+
 pub fn query(
     backend: &Backend,
     request: &Query,
@@ -93,11 +99,9 @@ pub fn query(
             }
             _ => vec![],
         };
-        if matches!(
-            provider.as_str(),
-            "desktopapplications" | "providerlist" | "bluetooth"
-        ) || (provider.starts_with("menus") && !provider.ends_with(":repositories"))
-        {
+        // A direct repository lookup already has its result. Generic menus
+        // still rank their entries under the resolved menus:<name> provider.
+        if uses_ranking(provider) && !provider.ends_with(":repositories") {
             rank(backend, &mut entries, &request.query, request.exactsearch)?;
         }
         items.extend(entries);
@@ -124,11 +128,16 @@ fn match_score(query: &str, text: &str, exact: bool) -> Option<(i32, Vec<i32>)> 
 fn rank(backend: &Backend, items: &mut Vec<Item>, query: &str, exact: bool) -> Result<()> {
     let usage: HashMap<(String, String), i64> = {
         let store = backend.reader.lock().unwrap();
-        let mut statement = store
-            .db
-            .prepare("SELECT provider,id,count FROM usage ORDER BY last_used DESC LIMIT 10000")?;
+        // Filter legacy rows before the limit so they cannot displace useful scores.
+        let mut statement = store.db.prepare_cached(
+            "SELECT provider,id,count FROM usage
+             WHERE provider IN (?1,?2,?3,?4) OR provider GLOB 'menus:*'
+             ORDER BY last_used DESC LIMIT 10000",
+        )?;
         statement
-            .query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?
+            .query_map(RANKED_PROVIDERS, |row| {
+                Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+            })?
             .collect::<rusqlite::Result<_>>()?
     };
     items.retain_mut(|item| {
@@ -891,7 +900,7 @@ pub fn activate(backend: &Backend, action: &Activation) -> Result<()> {
         }
         _ => bail!("Unsupported provider"),
     }
-    if !matches!(action.provider.as_str(), "clipboard" | "todo") {
+    if uses_ranking(&action.provider) {
         backend.store.lock().unwrap().db.execute("INSERT INTO usage(provider,id,count,last_used) VALUES(?1,?2,1,?3) ON CONFLICT(provider,id) DO UPDATE SET count=MIN(count+1,1000000),last_used=excluded.last_used",params![action.provider,action.identifier,chrono::Local::now().timestamp()])?;
     }
     Ok(())
