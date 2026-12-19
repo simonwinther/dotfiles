@@ -6,9 +6,11 @@ use std::{
     io::{self, BufReader, Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+mod helper;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -301,28 +303,23 @@ pub fn prepare_batch(items: &[Item]) -> Result<Vec<Payload>> {
 }
 
 pub fn copy(payload: &Payload) -> Result<()> {
-    let mut child = Command::new("wl-copy")
-        .args(["--type", &payload.mime])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Start wl-copy")?;
-    child
-        .stdin
-        .take()
-        .context("Open clipboard input")?
-        .write_all(&payload.bytes)?;
-    ensure!(child.wait()?.success(), "Could not acquire the clipboard");
+    helper::run(
+        Command::new("wl-copy").args(["--type", &payload.mime]),
+        Some(&payload.bytes),
+        Duration::from_secs(10),
+    )
+    .context("Could not acquire the clipboard")?;
     Ok(())
 }
 
 pub fn active_window() -> Result<Value> {
-    let output = Command::new("hyprctl")
-        .args(["-j", "activewindow"])
-        .output()?;
-    ensure!(output.status.success(), "Could not read the active window");
-    Ok(serde_json::from_slice(&output.stdout)?)
+    let output = helper::run(
+        Command::new("hyprctl").args(["-j", "activewindow"]),
+        None,
+        Duration::from_secs(5),
+    )
+    .context("Could not read the active window")?;
+    Ok(serde_json::from_slice(&output)?)
 }
 
 pub trait Desktop {
@@ -346,9 +343,14 @@ impl Desktop for Hyprland {
         let code = format!(
             "hl.dispatch(hl.dsp.send_shortcut({{ mods = \"{mods}\", key = \"V\", window = {selector} }}))"
         );
-        let result = Command::new("hyprctl").args(["eval", &code]).output()?;
+        let output = helper::run(
+            Command::new("hyprctl").args(["eval", &code]),
+            None,
+            Duration::from_secs(5),
+        )
+        .context("Could not deliver paste shortcut")?;
         ensure!(
-            result.status.success() && !String::from_utf8_lossy(&result.stdout).contains("error"),
+            !String::from_utf8_lossy(&output).contains("error"),
             "Could not deliver paste shortcut"
         );
         Ok(())
