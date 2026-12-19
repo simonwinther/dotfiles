@@ -69,16 +69,9 @@ enum Outcome {
 }
 
 impl Chooser {
-    fn new(folders: Vec<Folder>, root: &Path, unit: &'static str) -> Self {
-        let matcher = Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), Some(2), 1);
-        let injector = matcher.injector();
-        for folder in folders {
-            injector.push(folder, |folder, columns| {
-                columns[0] = folder.display.as_str().into();
-            });
-        }
+    fn new(root: &Path, unit: &'static str) -> Self {
         Self {
-            matcher,
+            matcher: Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), Some(2), 1),
             highlighter: Matcher::new(Config::DEFAULT.match_paths()),
             query: String::new(),
             cursor: 0,
@@ -87,6 +80,15 @@ impl Chooser {
             rows: 1,
             unit,
             root: display_path(root),
+        }
+    }
+
+    fn populate(&mut self, folders: Vec<Folder>) {
+        let injector = self.matcher.injector();
+        for folder in folders {
+            injector.push(folder, |folder, columns| {
+                columns[0] = folder.display.as_str().into();
+            });
         }
     }
 
@@ -144,7 +146,7 @@ impl Chooser {
         self.offset = 0;
     }
 
-    fn draw(&mut self, frame: &mut Frame, palette: Palette) {
+    fn draw(&mut self, frame: &mut Frame, palette: Palette, empty: &str) {
         let area = frame.area();
         frame.render_widget(Clear, area);
         frame.render_widget(
@@ -230,7 +232,7 @@ impl Chooser {
             &mut state,
         );
         if count == 0 {
-            frame.render_widget(Paragraph::new("No matching folders").style(muted), list);
+            frame.render_widget(Paragraph::new(empty).style(muted), list);
         }
         frame.render_widget(
             Paragraph::new(
@@ -244,22 +246,47 @@ impl Chooser {
 
 pub(super) fn choose(
     terminal: &mut ratatui::DefaultTerminal,
-    folders: Vec<Folder>,
-    root: &Path,
-    unit: &'static str,
-    palette: Palette,
+    picker: &mut Picker,
 ) -> Result<Option<PathBuf>> {
-    let mut chooser = Chooser::new(folders, root, unit);
+    let mut chooser = Chooser::new(&picker.options.root, picker.unit());
+    let mut loading = true;
+    let mut first = true;
+    let mut redraw = true;
     let mut accept = false;
     loop {
-        let running = chooser.matcher.tick(2).running;
+        if loading && let Some(folders) = picker.poll_folders(first) {
+            chooser.populate(folders);
+            loading = false;
+            redraw = true;
+        }
+        first = false;
+        let status = chooser.matcher.tick(2);
+        let running = loading || status.running;
         if accept && !running {
             return Ok(chooser.current());
         }
-        terminal.draw(|frame| chooser.draw(frame, palette))?;
-        if !event::poll(Duration::from_millis(if running { 8 } else { 250 }))? {
+        if redraw || status.changed {
+            let empty = if loading {
+                "Loading folders…"
+            } else if chooser.matcher.snapshot().item_count() == 0 {
+                picker.error.as_deref().unwrap_or("No matching folders")
+            } else {
+                "No matching folders"
+            };
+            terminal.draw(|frame| chooser.draw(frame, picker.palette, empty))?;
+            redraw = false;
+        }
+        let delay = if status.running {
+            8
+        } else if loading {
+            40
+        } else {
+            250
+        };
+        if !event::poll(Duration::from_millis(delay))? {
             continue;
         }
+        redraw = true;
         match event::read()? {
             Event::Key(key) => match chooser.key(key) {
                 Outcome::Cancelled => return Ok(None),
@@ -323,14 +350,15 @@ mod tests {
             PathBuf::from("/n/Machine Learning/Lectures/a.pdf"),
             PathBuf::from("/n/Operating Systems/b.pdf"),
         ];
-        let mut chooser = Chooser::new(
-            folders(Path::new("/n"), paths.iter().map(PathBuf::as_path), None),
-            Path::new("/n"),
-            "PDFs",
-        );
+        let mut chooser = Chooser::new(Path::new("/n"), "PDFs");
         for c in "operating".chars() {
             chooser.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
+        chooser.populate(folders(
+            Path::new("/n"),
+            paths.iter().map(PathBuf::as_path),
+            None,
+        ));
         settle(&mut chooser);
         assert_eq!(chooser.count(), 1);
         assert!(matches!(
@@ -348,7 +376,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
-            .draw(|frame| chooser.draw(frame, Palette::current()))
+            .draw(|frame| chooser.draw(frame, Palette::current(), "No matching folders"))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let text: String = (0..12)

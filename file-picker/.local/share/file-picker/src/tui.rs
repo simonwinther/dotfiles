@@ -427,16 +427,26 @@ impl Picker {
         if self.options.pdf { "PDFs" } else { "files" }
     }
 
-    /// Folders that contain listed files, with the selected file's folder first.
-    fn folders(&self) -> Vec<folder::Folder> {
+    /// Content search can open before the filename loop has run. Drain its
+    /// existing feed here and never freeze the chooser on a partial first page.
+    fn poll_folders(&mut self, first: bool) -> Option<Vec<folder::Folder>> {
+        if !self.poll_scan() && !first {
+            return None;
+        }
+        if self.replacement.is_some() || (self.updating && !self.complete) {
+            return None;
+        }
         let snapshot = self.matcher.snapshot();
         let current = self.current_path();
-        folder::folders(
+        let choices = folder::folders(
             &self.options.root,
             (0..snapshot.item_count())
                 .filter_map(|i| snapshot.get_item(i).map(|item| item.data.path.as_path())),
             current.as_deref().and_then(Path::parent),
-        )
+        );
+        // A stale cache may have no files below the root. Wait for the refresh
+        // in that case, without re-enumerating the same paths on every tick.
+        (!choices.is_empty() || !self.updating).then_some(choices)
     }
 
     /// Narrow this view to `folder`; Esc restores the current list exactly.
@@ -596,6 +606,32 @@ impl Picker {
         self.error = None;
         self.updating = true;
         self.scan = Some(scan);
+    }
+
+    fn poll_scan(&mut self) -> bool {
+        let mut redraw = false;
+        if let Some(scan) = &mut self.scan {
+            match scan.poll() {
+                Ok((updates, finished)) => {
+                    redraw = finished || !updates.is_empty();
+                    for update in updates {
+                        self.receive(update);
+                    }
+                    if finished {
+                        self.scan = None;
+                        self.updating = false;
+                    }
+                }
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    self.scan = None;
+                    self.updating = false;
+                    self.pending = None;
+                    redraw = true;
+                }
+            }
+        }
+        self.replace_if_ready() || redraw
     }
 
     fn receive(&mut self, update: Update) {
@@ -1445,13 +1481,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                     Ok((pdf::Exit::Scope(target, query), _)) => {
                         let folder = match target {
                             pdf::ScopeTarget::Folder(folder) => Some(folder),
-                            pdf::ScopeTarget::Choose => folder::choose(
-                                terminal,
-                                picker.folders(),
-                                &picker.options.root,
-                                picker.unit(),
-                                picker.palette,
-                            )?,
+                            pdf::ScopeTarget::Choose => folder::choose(terminal, &mut picker)?,
                         };
                         if let Some(folder) = folder
                             && let Err(error) = picker.enter_folder(folder)
@@ -1476,29 +1506,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                 redraw = true;
             }
             recorder.observe(&picker, None);
-            if let Some(scan) = &mut picker.scan {
-                match scan.poll() {
-                    Ok((updates, finished)) => {
-                        for update in updates {
-                            picker.receive(update);
-                            redraw = true;
-                        }
-                        if finished {
-                            picker.scan = None;
-                            picker.updating = false;
-                            redraw = true;
-                        }
-                    }
-                    Err(error) => {
-                        picker.error = Some(error.to_string());
-                        picker.scan = None;
-                        picker.updating = false;
-                        picker.pending = None;
-                        redraw = true;
-                    }
-                }
-            }
-            redraw |= picker.replace_if_ready();
+            redraw |= picker.poll_scan();
             // Freeze the snapshot while jump labels refer to the visible rows.
             let running = if picker.jump.is_none() {
                 let status = picker.tick_matcher(1);
@@ -1554,14 +1562,7 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                 Event::Key(key) => match picker.key(key)? {
                     Some(PickerExit::SearchPdfContents(query)) => content_query = Some(query),
                     Some(PickerExit::ChooseFolder) => {
-                        let folders = picker.folders();
-                        if let Some(folder) = folder::choose(
-                            terminal,
-                            folders,
-                            &picker.options.root,
-                            picker.unit(),
-                            picker.palette,
-                        )? {
+                        if let Some(folder) = folder::choose(terminal, &mut picker)? {
                             picker.enter_folder(folder)?;
                         }
                     }
@@ -1671,6 +1672,60 @@ mod tests {
     }
 
     #[test]
+    fn folder_chooser_uses_the_waiting_filename_feed_in_pdf_contents() {
+        let options = Options::parse(["--pdf-contents".into(), "/n".into()]).unwrap();
+        for replay in [false, true] {
+            let mut picker = Picker::new(&options);
+            if replay {
+                let trail = session_trail(&picker, Some("loss"), None).unwrap();
+                let query = picker.replay(trails::Replay::exact(&trail)).unwrap();
+                assert_eq!(query.as_deref(), Some("loss"));
+            } else {
+                picker.follow(Scan::start(&options).unwrap());
+            }
+            let (sender, receiver) = mpsc::channel();
+            picker.scan.as_mut().unwrap().reader = receiver;
+            assert!(picker.poll_folders(true).is_none());
+            if replay {
+                refresh_files(&mut picker, &["/n/root.pdf".into()], true);
+            } else {
+                refresh_files(&mut picker, &["/n/ml/week.pdf".into()], false);
+            }
+            assert!(picker.poll_folders(true).is_none());
+            read_updates(
+                b"fresh\0/n/ml/week.pdf\0/n/os/slides.pdf\0\0ready\0".as_slice(),
+                &sender,
+            )
+            .unwrap();
+            let start = Instant::now();
+            let folders = loop {
+                if let Some(folders) = picker.poll_folders(false) {
+                    break folders;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(folders.len(), 2);
+            assert_eq!(folders[0].path, Path::new("/n/ml"));
+            assert_eq!(folders[1].path, Path::new("/n/os"));
+        }
+    }
+
+    #[test]
+    fn folder_chooser_stops_waiting_on_a_failed_feed() {
+        let options = Options::parse(["--pdf-contents".into()]).unwrap();
+        let mut picker = Picker::new(&options);
+        picker.follow(Scan::start(&options).unwrap());
+        let (sender, receiver) = mpsc::channel();
+        picker.scan.as_mut().unwrap().reader = receiver;
+        sender
+            .send(ScanEvent::Finished(Err(io::Error::other("scan failed"))))
+            .unwrap();
+        assert!(picker.poll_folders(true).unwrap().is_empty());
+        assert_eq!(picker.error.as_deref(), Some("scan failed"));
+    }
+
+    #[test]
     fn folder_scope_narrows_to_the_selected_pdf_folder_and_escape_restores_the_list() {
         let names = [
             PathBuf::from("/n/ml/lectures/week2.pdf"),
@@ -1684,7 +1739,8 @@ mod tests {
         picker.mode = Mode::Normal;
         picker.selected = 1;
         let folders: Vec<_> = picker
-            .folders()
+            .poll_folders(true)
+            .unwrap()
             .into_iter()
             .map(|folder| (folder.path, folder.files))
             .collect();
