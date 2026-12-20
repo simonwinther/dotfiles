@@ -80,9 +80,11 @@ shell-integration-features = no-cursor
 keybind = ctrl+v=paste_from_clipboard
 keybind = performable:ctrl+c=copy_to_clipboard
 
-# Remove the default Ctrl+Shift+C/V bindings
+# Send Ctrl+V directly to terminal applications for image paste in Codex.
+keybind = ctrl+shift+v=text:\x16
+
+# Remove the default Ctrl+Shift+C binding.
 keybind = ctrl+shift+c=unbind
-keybind = ctrl+shift+v=unbind
 
 
 # ------------------------------------------------------------
