@@ -75,13 +75,12 @@ shell-integration-features = no-cursor
 # Clipboard
 # ------------------------------------------------------------
 
-# Ctrl+V pastes and Ctrl+C copies a selection (without one it still sends
-# SIGINT). Neovim never sees Ctrl+V, so use its built-in Ctrl+Q for V-BLOCK.
-keybind = ctrl+v=paste_from_clipboard
-keybind = performable:ctrl+c=copy_to_clipboard
-
-# Send Ctrl+V directly to terminal applications for image paste in Codex.
+# Let terminal applications handle both paste shortcuts, including images in Codex.
+keybind = ctrl+v=text:\x16
 keybind = ctrl+shift+v=text:\x16
+
+# Ctrl+C copies a selection; without one it still sends SIGINT.
+keybind = performable:ctrl+c=copy_to_clipboard
 
 # Remove the default Ctrl+Shift+C binding.
 keybind = ctrl+shift+c=unbind
