@@ -113,13 +113,13 @@ fn lines(view: leader::View) -> Vec<Line<'static>> {
         "",
         "Available while searching or navigating",
         "Ctrl+C            Close the picker",
+        "Alt+S             Show jump labels; type a label to select its row",
+        "                  A completed jump enters normal mode",
+        "Alt+S / Esc       Cancel jump labels",
+        "Backspace         Remove the last jump-label character",
     ];
     if !contents {
         shortcuts.extend([
-            "Alt+S             Show jump labels; type a label to select its row",
-            "                  A completed jump enters normal mode",
-            "Alt+S / Esc       Cancel jump labels",
-            "Backspace         Remove the last jump-label character",
             "Ctrl+O            Open selected files",
             "Ctrl+G            Drag selected files",
             "Ctrl+Y            Copy one selected file path",
@@ -171,7 +171,7 @@ mod tests {
                 .join("\n")
         };
         assert!(text(&pdf).contains("Alt+S"));
-        assert!(!text(&contents).contains("Alt+S"));
+        assert!(text(&contents).contains("Alt+S"));
         assert!(!text(&pdf).contains("Tab / Shift+Tab"));
         assert!(text(&all).contains("Tab / Shift+Tab"));
         assert!(text(&contents).contains("Open directory"));

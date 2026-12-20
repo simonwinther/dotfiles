@@ -29,6 +29,7 @@ struct Search {
     rows: usize,
     preview: PagePreview,
     accept: bool,
+    jump: Option<jump::Jump>,
     reveal: leader::Reveal,
     help: help::Help,
 }
@@ -47,6 +48,7 @@ impl Search {
             rows: 1,
             preview: PagePreview::new(),
             accept: false,
+            jump: None,
             reveal: leader::Reveal::default(),
             help: help::Help::default(),
         };
@@ -88,7 +90,10 @@ impl Search {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Exit::Closed);
         }
-        if self.help.key(key, self.mode == Mode::Normal) {
+        if self
+            .help
+            .key(key, self.mode == Mode::Normal && self.jump.is_none())
+        {
             return None;
         }
         if self.mode == Mode::Leader {
@@ -109,6 +114,17 @@ impl Search {
                 leader::Action::RepeatLast => Some(Exit::History(trails::Request::RepeatLast)),
                 _ => None,
             };
+        }
+        let count = self.matcher.snapshot().matched_item_count() as usize;
+        let visible = count.saturating_sub(self.offset).min(self.rows);
+        match jump::key(&mut self.jump, &key, visible) {
+            jump::Outcome::Ignored => {}
+            jump::Outcome::Handled => return None,
+            jump::Outcome::Row(row) => {
+                self.selected = self.offset + row;
+                self.mode = Mode::Normal;
+                return None;
+            }
         }
         let key = self.mode.translate(key)?;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -181,7 +197,7 @@ impl Search {
             cursor: self.cursor,
             mode: Some(self.mode),
             count: format!("{count} / {} passages", snapshot.item_count()),
-            focused: !self.help.open,
+            focused: !self.help.open && self.jump.is_none(),
         }
         .draw(frame, query, palette);
         let panes = [Constraint::Percentage(48), Constraint::Percentage(52)];
@@ -195,9 +211,19 @@ impl Search {
         self.offset = self
             .offset
             .clamp((self.selected + 1).saturating_sub(self.rows), self.selected);
+        let end = (self.offset + self.rows).min(count);
+        if self
+            .jump
+            .as_ref()
+            .is_some_and(|jump| !jump.covers(end - self.offset))
+        {
+            self.jump = None;
+        }
+        let jump = self.jump.as_ref();
         let items = snapshot
-            .matched_items(self.offset as u32..(self.offset + self.rows).min(count) as u32)
-            .map(|item| {
+            .matched_items(self.offset as u32..end as u32)
+            .enumerate()
+            .map(|(row, item)| {
                 let mut indices = Vec::new();
                 snapshot.pattern().column_pattern(0).indices(
                     item.matcher_columns[0].slice(..),
@@ -216,8 +242,11 @@ impl Search {
                     .chars()
                     .map(|c| if c.is_control() { '�' } else { c })
                     .collect();
+                let mut heading: Vec<Span> =
+                    jump.map(|j| j.span(row, palette)).into_iter().collect();
+                heading.push(Span::raw(format!("p. {}  {name}", item.data.page)));
                 ListItem::new(vec![
-                    Line::from(format!("p. {}  {name}", item.data.page)),
+                    Line::from(heading),
                     snippet(
                         &item.data.text,
                         &indices,
@@ -270,9 +299,10 @@ impl Search {
             frame.render_widget(Paragraph::new("Reading PDFs…").style(muted), status);
         }
         let hints = match self.mode {
-            Mode::Insert => "Type to search   Enter open page   Esc normal mode",
+            _ if self.jump.is_some() => "Type a label to select its row   Alt+S/Esc cancel",
+            Mode::Insert => "Type to search   Alt+S jump   Enter open page   Esc normal mode",
             Mode::Leader => "",
-            _ => "Space actions   j/k move   gg/G first/last   / edit   Enter open page   Esc back",
+            _ => "Space actions   j/k move   Alt+S jump   / edit   Enter open page   Esc back",
         };
         frame.render_widget(Paragraph::new(hints).style(muted), footer.hints);
         if leader_open {
@@ -333,9 +363,15 @@ pub(super) fn pick(
             redraw = true;
         }
         observe(&search.query);
-        let status = search.matcher.tick(2);
-        redraw |= status.changed | search.preview.poll();
-        if search.accept && !search.help.open && !status.running {
+        // Freeze the snapshot while jump labels refer to the visible rows.
+        let (changed, running) = if search.jump.is_none() {
+            let status = search.matcher.tick(2);
+            (status.changed, status.running)
+        } else {
+            (false, true)
+        };
+        redraw |= changed | search.preview.poll();
+        if search.accept && !search.help.open && !running {
             search.accept = false;
             if let Some(exit) = search.selected(Choice::Default) {
                 return Ok((exit, search.query));
@@ -346,7 +382,7 @@ pub(super) fn pick(
             search.preview.after_draw()?;
             redraw = search.reveal.animating();
         }
-        let delay = if redraw || indexing || status.running {
+        let delay = if redraw || indexing || running {
             16
         } else {
             80
@@ -357,7 +393,7 @@ pub(super) fn pick(
         redraw = true;
         match event::read()? {
             Event::Key(key) => {
-                if let Some(exit) = search.key(key, status.running) {
+                if let Some(exit) = search.key(key, running) {
                     if let Exit::Selected(selection) = &exit
                         && selection.action == SelectionAction::Trash
                         && !confirm::run(terminal, &selection.paths, palette)?
@@ -367,7 +403,9 @@ pub(super) fn pick(
                     return Ok((exit, search.query));
                 }
             }
-            Event::Paste(text) if !search.help.open && search.mode == Mode::Insert => {
+            Event::Paste(text)
+                if !search.help.open && search.jump.is_none() && search.mode == Mode::Insert =>
+            {
                 input::insert_text(&mut search.query, &mut search.cursor, &text);
                 search.reparse();
             }
@@ -379,6 +417,36 @@ pub(super) fn pick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_labels_select_a_passage_from_insert_mode() {
+        let mut search = Search::new(home(), String::new());
+        let injector = search.matcher.injector();
+        for page in 1..=3 {
+            injector.push(
+                Passage {
+                    path: Path::new("/tmp/notes.pdf").into(),
+                    page,
+                    text: format!("passage {page}"),
+                },
+                |item, cols| cols[0] = item.text.as_str().into(),
+            );
+        }
+        while search.matcher.tick(10).running {}
+        search.rows = 3;
+        search.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), false);
+        search.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), false);
+        assert_eq!(search.selected, 2);
+        assert!(search.mode == Mode::Normal);
+        assert!(search.query.is_empty());
+        search.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), false);
+        assert!(
+            search
+                .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false)
+                .is_none()
+        );
+        assert!(search.jump.is_none());
+    }
 
     #[test]
     fn help_is_normal_mode_only_and_escape_returns_to_the_same_search() {

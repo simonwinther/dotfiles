@@ -58,6 +58,7 @@ struct Chooser {
     selected: usize,
     offset: usize,
     rows: usize,
+    jump: Option<jump::Jump>,
     unit: &'static str,
     root: String,
 }
@@ -78,6 +79,7 @@ impl Chooser {
             selected: 0,
             offset: 0,
             rows: 1,
+            jump: None,
             unit,
             root: display_path(root),
         }
@@ -113,6 +115,15 @@ impl Chooser {
     fn key(&mut self, key: KeyEvent) -> Outcome {
         if key.kind == KeyEventKind::Release {
             return Outcome::Pending;
+        }
+        let visible = self.count().saturating_sub(self.offset).min(self.rows);
+        match jump::key(&mut self.jump, &key, visible) {
+            jump::Outcome::Ignored => {}
+            jump::Outcome::Handled => return Outcome::Pending,
+            jump::Outcome::Row(row) => {
+                self.selected = self.offset + row;
+                return Outcome::Pending;
+            }
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let half_page = (self.rows / 2).max(1) as isize;
@@ -179,7 +190,7 @@ impl Chooser {
             cursor: self.cursor,
             mode: None,
             count: format!("{count} / {} folders", snapshot.item_count()),
-            focused: true,
+            focused: self.jump.is_none(),
         }
         .draw(frame, search, palette);
         self.rows = usize::from(list.height).max(1);
@@ -188,39 +199,47 @@ impl Chooser {
             .offset
             .clamp((self.selected + 1).saturating_sub(self.rows), self.selected);
         let end = (self.offset + self.rows).min(count);
-        let items: Vec<_> = snapshot
-            .matched_items(self.offset as u32..end as u32)
-            .map(|item| {
-                let mut indices = Vec::new();
-                snapshot.pattern().column_pattern(0).indices(
-                    item.matcher_columns[0].slice(..),
-                    &mut self.highlighter,
-                    &mut indices,
-                );
-                indices.sort_unstable();
-                indices.dedup();
-                let mut spans: Vec<_> = item
-                    .data
-                    .display
-                    .graphemes(true)
-                    .enumerate()
-                    .map(|(i, grapheme)| {
-                        let style = if indices.binary_search(&(i as u32)).is_ok() {
-                            accent
-                        } else {
-                            Style::default().fg(palette.fg)
-                        };
-                        Span::styled(grapheme.to_owned(), style)
-                    })
-                    .collect();
-                let unit = match item.data.files {
-                    1 => self.unit.trim_end_matches('s'),
-                    _ => self.unit,
-                };
-                spans.push(Span::styled(format!("  {} {unit}", item.data.files), muted));
-                ListItem::new(Line::from(spans))
-            })
-            .collect();
+        if self
+            .jump
+            .as_ref()
+            .is_some_and(|jump| !jump.covers(end - self.offset))
+        {
+            self.jump = None;
+        }
+        let jump = self.jump.as_ref();
+        let items: Vec<_> =
+            snapshot
+                .matched_items(self.offset as u32..end as u32)
+                .enumerate()
+                .map(|(row, item)| {
+                    let mut indices = Vec::new();
+                    snapshot.pattern().column_pattern(0).indices(
+                        item.matcher_columns[0].slice(..),
+                        &mut self.highlighter,
+                        &mut indices,
+                    );
+                    indices.sort_unstable();
+                    indices.dedup();
+                    let mut spans: Vec<_> =
+                        jump.map(|j| j.span(row, palette)).into_iter().collect();
+                    spans.extend(item.data.display.graphemes(true).enumerate().map(
+                        |(i, grapheme)| {
+                            let style = if indices.binary_search(&(i as u32)).is_ok() {
+                                accent
+                            } else {
+                                Style::default().fg(palette.fg)
+                            };
+                            Span::styled(grapheme.to_owned(), style)
+                        },
+                    ));
+                    let unit = match item.data.files {
+                        1 => self.unit.trim_end_matches('s'),
+                        _ => self.unit,
+                    };
+                    spans.push(Span::styled(format!("  {} {unit}", item.data.files), muted));
+                    ListItem::new(Line::from(spans))
+                })
+                .collect();
         let mut state =
             ListState::default().with_selected((count > 0).then_some(self.selected - self.offset));
         frame.render_stateful_widget(
@@ -235,9 +254,11 @@ impl Chooser {
             frame.render_widget(Paragraph::new(empty).style(muted), list);
         }
         frame.render_widget(
-            Paragraph::new(
-                "Type to filter   Ctrl+J/K move   Enter search this folder   Esc cancel",
-            )
+            Paragraph::new(if self.jump.is_some() {
+                "Type a label to select its row   Alt+S/Esc cancel"
+            } else {
+                "Type to filter   Ctrl+J/K move   Alt+S jump   Enter search this folder   Esc cancel"
+            })
             .style(muted),
             hints,
         );
@@ -260,7 +281,15 @@ pub(super) fn choose(
             redraw = true;
         }
         first = false;
-        let status = chooser.matcher.tick(2);
+        // Freeze the snapshot while jump labels refer to the visible rows.
+        let status = if chooser.jump.is_none() {
+            chooser.matcher.tick(2)
+        } else {
+            nucleo::Status {
+                changed: false,
+                running: true,
+            }
+        };
         let running = loading || status.running;
         if accept && !running {
             return Ok(chooser.current());
@@ -293,7 +322,7 @@ pub(super) fn choose(
                 Outcome::Chosen => accept = true,
                 Outcome::Pending => {}
             },
-            Event::Paste(text) => {
+            Event::Paste(text) if chooser.jump.is_none() => {
                 input::insert_text(&mut chooser.query, &mut chooser.cursor, &text);
                 chooser.reparse();
             }
@@ -342,6 +371,27 @@ mod tests {
                 ("/notes/ml", 2),
             ]
         );
+    }
+
+    #[test]
+    fn jump_labels_select_a_folder_without_typing_into_the_query() {
+        let paths = [
+            PathBuf::from("/n/a/1.pdf"),
+            PathBuf::from("/n/b/2.pdf"),
+            PathBuf::from("/n/c/3.pdf"),
+        ];
+        let mut chooser = Chooser::new(Path::new("/n"), "PDFs");
+        chooser.populate(folders(
+            Path::new("/n"),
+            paths.iter().map(PathBuf::as_path),
+            None,
+        ));
+        settle(&mut chooser);
+        chooser.rows = 3;
+        chooser.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+        chooser.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(chooser.query.is_empty());
+        assert_eq!(chooser.current(), Some(PathBuf::from("/n/b")));
     }
 
     #[test]

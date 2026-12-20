@@ -3,6 +3,7 @@ mod confirm;
 mod folder;
 mod help;
 mod input;
+mod jump;
 mod leader;
 mod pdf;
 mod trails;
@@ -279,31 +280,6 @@ impl Drop for Scan {
     }
 }
 
-struct Jump {
-    labels: Vec<String>,
-    prefix: String,
-}
-
-fn labels(count: usize) -> Vec<String> {
-    let alphabet: Vec<_> = "ABCDEFGHIJKLMNOPQRSTUVWXYZÆØÅ".chars().collect();
-    let mut width = 1;
-    let mut capacity = alphabet.len();
-    while capacity < count {
-        width += 1;
-        capacity = capacity.saturating_mul(alphabet.len());
-    }
-    (0..count)
-        .map(|mut index| {
-            let mut code = vec![alphabet[0]; width];
-            for letter in code.iter_mut().rev() {
-                *letter = alphabet[index % alphabet.len()];
-                index /= alphabet.len();
-            }
-            code.into_iter().collect()
-        })
-        .collect()
-}
-
 struct Picker {
     pdf_parent: Option<Box<Picker>>,
     /// The wider list to restore when Esc leaves a folder scope.
@@ -328,7 +304,7 @@ struct Picker {
     marked: Vec<PathBuf>,
     /// A replayed trail's file, selected once a snapshot contains it.
     focus: Option<PathBuf>,
-    jump: Option<Jump>,
+    jump: Option<jump::Jump>,
     menu: Option<(PathBuf, usize)>,
     pending: Option<Choice>,
     error: Option<String>,
@@ -891,41 +867,15 @@ impl Picker {
             }
             return Ok(None);
         }
-        if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('s' | 'S'))
-        {
-            self.jump = if self.jump.is_some() {
-                None
-            } else {
-                Some(Jump {
-                    labels: labels(self.count().saturating_sub(self.offset).min(self.rows)),
-                    prefix: String::new(),
-                })
-            };
-            return Ok(None);
-        }
-        if let Some(jump) = &mut self.jump {
-            match key.code {
-                KeyCode::Backspace => {
-                    jump.prefix.pop();
-                }
-                KeyCode::Char(c) => {
-                    jump.prefix.extend(c.to_uppercase());
-                    if let Some(index) = jump.labels.iter().position(|label| label == &jump.prefix)
-                    {
-                        self.selected = self.offset + index;
-                        self.jump = None;
-                        self.mode = Mode::Normal;
-                    } else if !jump
-                        .labels
-                        .iter()
-                        .any(|label| label.starts_with(&jump.prefix))
-                    {
-                        self.jump = None;
-                    }
-                }
-                _ => {}
+        let visible = self.count().saturating_sub(self.offset).min(self.rows);
+        match jump::key(&mut self.jump, &key, visible) {
+            jump::Outcome::Ignored => {}
+            jump::Outcome::Handled => return Ok(None),
+            jump::Outcome::Row(row) => {
+                self.selected = self.offset + row;
+                self.mode = Mode::Normal;
+                return Ok(None);
             }
-            return Ok(None);
         }
         match key.code {
             KeyCode::Enter => self.pending = Some(Choice::Default),
@@ -1077,16 +1027,8 @@ impl Picker {
                 )];
                 let mut reserved = 4;
                 if let Some(jump) = &self.jump {
-                    let label = &jump.labels[row];
-                    reserved += label.width() + 1;
-                    spans.push(Span::styled(
-                        if label.starts_with(&jump.prefix) {
-                            format!("{label} ")
-                        } else {
-                            " ".repeat(label.width() + 1)
-                        },
-                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-                    ));
+                    reserved += jump.width(row);
+                    spans.push(jump.span(row, p));
                 }
                 let mut indices = Vec::new();
                 snapshot.pattern().column_pattern(0).indices(
@@ -2076,8 +2018,8 @@ mod tests {
 
     #[test]
     fn jump_labels_follow_viewport_and_accept_danish_lowercase() {
-        assert_eq!(&labels(29)[26..], ["Æ", "Ø", "Å"]);
-        assert_eq!(&labels(31)[..3], ["AA", "AB", "AC"]);
+        assert_eq!(&jump::labels(29)[26..], ["Æ", "Ø", "Å"]);
+        assert_eq!(&jump::labels(31)[..3], ["AA", "AB", "AC"]);
         let names: Vec<_> = (0..40)
             .map(|n| PathBuf::from(format!("/tmp/{n:02}")))
             .collect();

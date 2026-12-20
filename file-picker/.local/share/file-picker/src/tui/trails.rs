@@ -122,6 +122,7 @@ struct Chooser {
     selected: usize,
     offset: usize,
     rows: usize,
+    jump: Option<jump::Jump>,
     now: u64,
     error: Option<String>,
 }
@@ -145,6 +146,7 @@ impl Chooser {
             selected: 0,
             offset: 0,
             rows: 1,
+            jump: None,
             now,
             error: None,
         };
@@ -225,6 +227,15 @@ impl Chooser {
         if key.kind == KeyEventKind::Release {
             return Response::Pending;
         }
+        let visible = self.count().saturating_sub(self.offset).min(self.rows);
+        match jump::key(&mut self.jump, &key, visible) {
+            jump::Outcome::Ignored => {}
+            jump::Outcome::Handled => return Response::Pending,
+            jump::Outcome::Row(row) => {
+                self.selected = self.offset + row;
+                return Response::Pending;
+            }
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let half_page = (self.rows / 2).max(1) as isize;
         match key.code {
@@ -304,7 +315,7 @@ impl Chooser {
             cursor: self.cursor,
             mode: None,
             count: format!("{count} / {} {unit}", snapshot.item_count()),
-            focused: true,
+            focused: self.jump.is_none(),
         }
         .draw(frame, search, palette);
         self.rows = usize::from(list.height).max(1);
@@ -313,11 +324,20 @@ impl Chooser {
             .offset
             .clamp((self.selected + 1).saturating_sub(self.rows), self.selected);
         let end = (self.offset + self.rows).min(count);
+        if self
+            .jump
+            .as_ref()
+            .is_some_and(|jump| !jump.covers(end - self.offset))
+        {
+            self.jump = None;
+        }
+        let jump = self.jump.as_ref();
         let meta_width = 5;
         let (ranking, now) = (self.ranking, self.now);
         let items: Vec<_> = snapshot
             .matched_items(self.offset as u32..end as u32)
-            .map(|item| {
+            .enumerate()
+            .map(|(row, item)| {
                 let mut indices = Vec::new();
                 snapshot.pattern().column_pattern(0).indices(
                     item.matcher_columns[0].slice(..),
@@ -327,10 +347,13 @@ impl Chooser {
                 indices.sort_unstable();
                 indices.dedup();
                 let meta = meta(ranking, &item.data.entry, now);
-                let mut spans = vec![Span::styled(format!("{meta:>meta_width$}  "), muted)];
+                let mut spans: Vec<_> = jump.map(|j| j.span(row, palette)).into_iter().collect();
+                spans.push(Span::styled(format!("{meta:>meta_width$}  "), muted));
                 // Keep the end of long trails, where the outcome is, in view.
                 let graphemes: Vec<_> = item.data.display.graphemes(true).collect();
-                let available = usize::from(list.width).saturating_sub(meta_width + 4);
+                let label_width = jump.map_or(0, |j| j.width(row));
+                let available =
+                    usize::from(list.width).saturating_sub(meta_width + 4 + label_width);
                 let mut width = item.data.display.width();
                 let mut start = 0;
                 if width > available {
@@ -381,9 +404,11 @@ impl Chooser {
         });
         frame.render_widget(Paragraph::new(detail).style(muted), status);
         frame.render_widget(
-            Paragraph::new(
-                "Type to search   Tab/Ctrl+R next tab   Enter replay   Ctrl+X forget   Esc back",
-            )
+            Paragraph::new(if self.jump.is_some() {
+                "Type a label to select its row   Alt+S/Esc cancel"
+            } else {
+                "Type to search   Tab/Ctrl+R next tab   Alt+S jump   Enter replay   Ctrl+X forget   Esc back"
+            })
             .style(muted),
             hints,
         );
@@ -400,7 +425,8 @@ pub(super) fn choose(
     let mut chooser = Chooser::new(path.to_owned(), trails, history::now());
     let mut accept = false;
     loop {
-        let running = chooser.matcher.tick(2).running;
+        // Freeze the snapshot while jump labels refer to the visible rows.
+        let running = chooser.jump.is_some() || chooser.matcher.tick(2).running;
         if accept && !running {
             return Ok(chooser.replay());
         }
@@ -414,7 +440,7 @@ pub(super) fn choose(
                 Response::Chosen => accept = true,
                 Response::Pending => {}
             },
-            Event::Paste(text) => {
+            Event::Paste(text) if chooser.jump.is_none() => {
                 input::insert_text(&mut chooser.query, &mut chooser.cursor, &text);
                 chooser.reparse();
             }
@@ -559,6 +585,34 @@ mod tests {
             chooser.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             Response::Cancelled
         ));
+    }
+
+    #[test]
+    fn jump_labels_select_a_trail_and_render_beside_it() {
+        let now = 1_000_000;
+        let trails = vec![
+            lecture_trail(now - 300, "loss"),
+            lecture_trail(now - 200, "kernel"),
+        ];
+        let mut chooser = Chooser::new(PathBuf::new(), trails.clone(), now);
+        settle(&mut chooser);
+        let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
+        terminal
+            .draw(|frame| chooser.draw(frame, Palette::current()))
+            .unwrap();
+        chooser.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+        terminal
+            .draw(|frame| chooser.draw(frame, Palette::current()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..12)
+            .flat_map(|y| (0..90).map(move |x| (x, y)))
+            .map(|position| buffer[position].symbol().to_owned())
+            .collect();
+        assert!(text.contains("B "), "labels render beside each trail");
+        chooser.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(chooser.query.is_empty());
+        assert_eq!(chooser.current().unwrap().trail, trails[0]);
     }
 
     #[test]

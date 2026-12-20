@@ -72,7 +72,8 @@ query characters.
 In normal mode, **?** opens a scrollable keyboard reference for the current
 view. **Esc** or **?** closes help. In insert mode, `?` stays part of the query.
 **Alt+S** shows jump labels: type a label to select that row and return to normal
-mode, ready for a Space action.
+mode, ready for a Space action. It works in every list: PDFs, all files, PDF
+content results, the folder chooser and history. **Alt+S** or **Esc** cancels.
 
 In normal mode, **Space** shows the current view's actions in the lower-right
 corner. **Esc** dismisses the menu. From either content results or the
