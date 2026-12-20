@@ -156,50 +156,7 @@ vim.keymap.set("n", "<leader>sg", grep_cwd, { desc = "Grep current directory" })
 -- )
 
 vim.keymap.set("n", "<leader>sf", function()
-  local dir = grep_context()
-  local cwd = dir or LazyVim.root()
-  local picker_ignore = require("config.picker_ignore")
-  local rg_opts = {
-    "--column",
-    "--line-number",
-    "--no-heading",
-    "--color=always",
-    "--smart-case",
-    "--max-columns=500",
-    "--max-columns-preview",
-    "--max-filesize=5M",
-  }
-
-  vim.list_extend(rg_opts, picker_ignore.shell_argv(cwd))
-  table.insert(rg_opts, "-e")
-
-  require("fzf-lua").grep_project({
-    cwd = cwd,
-    follow = dir and true,
-    hidden = true,
-    prompt = "Fuzzy Grep [content]> ",
-    rg_opts = table.concat(rg_opts, " "),
-    fzf_opts = {
-      ["--delimiter"] = ":",
-      ["--nth"] = "3..",
-    },
-    actions = {
-      ["alt-f"] = false,
-    },
-    keymap = {
-      fzf = {
-        ["alt-f"] = [[change-nth(1..|3..)+transform-prompt(if [ "$FZF_NTH" = ".." ]; then printf "Fuzzy Grep [with files]> "; else printf "Fuzzy Grep [content]> "; fi)]],
-      },
-    },
-    winopts = {
-      title = " Fuzzy Grep (fzf) ",
-      width = 0.95,
-      preview = {
-        layout = "horizontal",
-        horizontal = "right:50%",
-      },
-    },
-  })
+  require("config.project_grep").open(grep_context())
 end, { desc = "Fuzzy Grep (fzf)" })
 
 -----------------------------------------
