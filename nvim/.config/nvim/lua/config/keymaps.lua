@@ -101,6 +101,16 @@ vim.keymap.set("n", "<leader>se", function()
 end, { desc = "Smart Find Files" })
 
 -----------------------------------------
+--- Grep from Neovim's working directory
+-----------------------------------------
+local function grep_cwd()
+  Snacks.picker.grep({ cwd = vim.fn.getcwd() })
+end
+
+vim.keymap.set("n", "<leader>sg", grep_cwd, { desc = "Grep (cwd)" })
+vim.keymap.set("n", "<leader>/", grep_cwd, { desc = "Grep (cwd)" })
+
+-----------------------------------------
 --- Search the directory displayed in Oil or containing the current file
 -----------------------------------------
 local function grep_context()
@@ -124,16 +134,16 @@ local function grep_context()
   end
 end
 
-local function grep_cwd()
+vim.keymap.set("n", "<leader>sG", function()
   local dir = grep_context()
   if not dir and vim.bo.buftype == "" and vim.api.nvim_buf_get_name(0) ~= "" then
     dir = vim.fs.dirname(vim.api.nvim_buf_get_name(0))
   end
-  Snacks.picker.grep({ cwd = dir or vim.fn.getcwd(), follow = dir and true, hidden = dir and true })
-end
-
-vim.keymap.set("n", "<leader>/", grep_cwd, { desc = "Grep current directory" })
-vim.keymap.set("n", "<leader>sg", grep_cwd, { desc = "Grep current directory" })
+  if not dir then
+    return grep_cwd()
+  end
+  Snacks.picker.grep({ cwd = dir, follow = true, hidden = true })
+end, { desc = "Grep (File or Oil Directory)" })
 
 -----------------------------------------
 --- Project-wide fuzzy grep
