@@ -75,9 +75,10 @@ shell-integration-features = no-cursor
 # Clipboard
 # ------------------------------------------------------------
 
-# Let terminal applications handle both paste shortcuts, including images in Codex.
-keybind = ctrl+v=text:\x16
-keybind = ctrl+shift+v=text:\x16
+# Paste text in Ghostty. With an image-only clipboard, pass the shortcut
+# through so the foreground application can read the image.
+keybind = performable:ctrl+v=paste_from_clipboard
+keybind = performable:ctrl+shift+v=paste_from_clipboard
 
 # Ctrl+C copies a selection; without one it still sends SIGINT.
 keybind = performable:ctrl+c=copy_to_clipboard
