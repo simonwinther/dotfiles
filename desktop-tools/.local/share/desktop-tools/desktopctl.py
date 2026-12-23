@@ -825,7 +825,7 @@ def apply_wallpaper(command, image, output, duration):
     raise ValueError(f"The wallpaper renderer did not display: {image}")
 
 
-def default_wallpaper(value):
+def default_wallpaper(value, *, fallback=None):
     # Older per-output selections also overwrote the top-level wallpaper.
     saved = value.get("wallpapers", {}).get("*") or value.get("wallpaper")
     if saved:
@@ -833,7 +833,7 @@ def default_wallpaper(value):
     background = STATE / "background"
     if background.is_symlink():
         return str(background.resolve())
-    return settings().get("defaultWallpaper", "")
+    return settings().get("defaultWallpaper", "") if fallback is None else fallback
 
 
 def wallpaper(args):
@@ -1969,6 +1969,17 @@ def active_keybindings():
 def keybindings():
     if not bar_config.open_panel(RUNTIME, "keybindings", state()):
         run_application(["desktop-bar-native", "--menu", "keybindings"])
+
+
+def seed_appearance(defaults):
+    """Fill missing choices without replacing a saved global or per-output wallpaper."""
+    with state_lock():
+        saved = load_state()
+        image = default_wallpaper(saved, fallback=defaults["wallpaper"])
+        seeded = {**defaults, "wallpaper": image, **saved}
+        seeded["wallpapers"] = {"*": image, **saved.get("wallpapers", {})}
+        if seeded != saved:
+            save_state(seeded)
 
 
 def seed_preferences():
