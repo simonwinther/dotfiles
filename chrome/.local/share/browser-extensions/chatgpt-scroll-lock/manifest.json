@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "ChatGPT Scroll Lock",
+  "version": "0.1.0",
+  "description": "Stop ChatGPT from scrolling the conversation by itself, with a jump-to-bottom button.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "page.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "controls.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}
