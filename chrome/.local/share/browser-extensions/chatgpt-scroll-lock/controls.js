@@ -1,11 +1,9 @@
-// Runs in the extension's isolated world. Scroll calls made here use the browser's
-// original methods, not the page-world versions that page.js guards, so the
-// jump button still works while the lock is on.
+// Runs in the extension's isolated world and draws the buttons. page.js owns all
+// scrolling, including the jump to the bottom, so the lock lets that one through.
 (() => {
   const STORAGE_KEY = "chatgpt-scroll-lock";
   const CHANGE_EVENT = "chatgpt-scroll-lock-change";
-  const MESSAGE_SELECTOR =
-    "[data-message-author-role], [data-message-id], [data-turn-id], [data-testid^='conversation-turn']";
+  const JUMP_EVENT = "chatgpt-scroll-lock-jump";
 
   const ICONS = {
     locked: `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>`,
@@ -30,26 +28,8 @@
     window.dispatchEvent(new CustomEvent(CHANGE_EVENT, { detail: value }));
   }
 
-  function isScrollable(element) {
-    const { overflowY } = getComputedStyle(element);
-    return (overflowY === "auto" || overflowY === "scroll") && element.scrollHeight > element.clientHeight;
-  }
-
-  function conversationScroller() {
-    const messages = document.querySelectorAll(MESSAGE_SELECTOR);
-    let node = messages[messages.length - 1]?.parentElement;
-    while (node && node !== document.body) {
-      if (isScrollable(node)) {
-        return node;
-      }
-      node = node.parentElement;
-    }
-    return document.scrollingElement;
-  }
-
   function jumpToBottom() {
-    const scroller = conversationScroller();
-    scroller?.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+    window.dispatchEvent(new CustomEvent(JUMP_EVENT));
   }
 
   function mount() {
