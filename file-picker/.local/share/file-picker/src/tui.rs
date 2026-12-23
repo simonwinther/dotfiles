@@ -1303,6 +1303,7 @@ struct Recorder {
     session: String,
     saved: Option<history::Trail>,
     typing: Option<(history::Trail, std::time::Instant)>,
+    save_error: Option<io::Error>,
 }
 
 fn same_place(a: &history::Step, b: &history::Step) -> bool {
@@ -1337,6 +1338,7 @@ impl Recorder {
             session: history::new_session(),
             saved: None,
             typing: None,
+            save_error: None,
         }
     }
 
@@ -1398,8 +1400,10 @@ impl Recorder {
         {
             self.session = history::new_session();
         }
-        if let Some(path) = &self.path {
-            let _ = history::save(path, &self.session, &trail);
+        if let Some(path) = &self.path
+            && let Err(error) = history::save(path, &self.session, &trail)
+        {
+            self.save_error = Some(error);
         }
         self.saved = Some(trail);
         self.typing = None;
@@ -1454,12 +1458,12 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
     let scan = Scan::spawn(options, crate::window_start())?;
     let mut picker = Picker::new(options);
     picker.follow(scan);
-    ratatui::run(|terminal| {
+    let mut recorder = Recorder::new();
+    let result = ratatui::run(|terminal| {
         execute!(io::stdout(), EnableBracketedPaste)?;
         let _paste = PasteMode;
         let mut redraw = true;
         let mut content_query = initial_content.map(str::to_owned);
-        let mut recorder = Recorder::new();
         loop {
             if let Some(query) = content_query.take() {
                 let mut observe = |query: &str| recorder.observe(&picker, Some(query));
@@ -1595,7 +1599,13 @@ pub(super) fn pick(options: &Options, initial_content: Option<&str>) -> Result<O
                 _ => {}
             }
         }
-    })
+    });
+    // Report once after restoring the terminal, without disrupting the chosen action.
+    if let Some(error) = recorder.save_error {
+        use std::io::Write;
+        let _ = writeln!(io::stderr(), "file-picker: could not save history: {error}");
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1868,13 +1878,30 @@ mod tests {
     }
 
     #[test]
+    fn recorder_keeps_the_selection_when_history_cannot_be_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut recorder = Recorder {
+            path: Some(directory.path().to_owned()),
+            ..Recorder::new()
+        };
+        let mut picker = fixture(&["/n/a.pdf".into()]);
+        picker.options.pdf = true;
+        let selection = Selection {
+            paths: vec!["/n/a.pdf".into()],
+            action: SelectionAction::OpenPdf(None),
+        };
+        recorder.finish(&picker, None, Some(&selection));
+        assert!(recorder.save_error.is_some());
+        assert_eq!(recorder.saved.unwrap().outcome, Some(outcome(&selection)));
+    }
+
+    #[test]
     fn recorder_saves_each_new_place_and_keeps_the_deeper_trail_after_esc() {
         let directory = tempfile::tempdir().unwrap();
         let mut recorder = Recorder {
             path: Some(directory.path().join("history.jsonl")),
             session: "test".into(),
-            saved: None,
-            typing: None,
+            ..Recorder::new()
         };
         let saved = |recorder: &Recorder| {
             history::load_except(recorder.path.as_ref().unwrap(), "other")
@@ -1915,8 +1942,7 @@ mod tests {
         let mut recorder = Recorder {
             path: Some(path.clone()),
             session: "test".into(),
-            saved: None,
-            typing: None,
+            ..Recorder::new()
         };
         let settle = |recorder: &mut Recorder, picker: &Picker| {
             recorder.observe(picker, Some(&picker.query));
