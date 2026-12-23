@@ -2031,6 +2031,8 @@ def prepare_break_reminders():
     source = preferences.read_text()
     import tomllib
     coop = tomllib.loads(source).get("coop", {})
+    if not isinstance(coop, dict) or not all(isinstance(coop.get(key, ""), str) for key in ("mode", "room_token")):
+        raise ValueError("Invalid [coop] preferences")
     if coop.get("mode") not in ("host", "guest") or coop.get("room_token"):
         return
     # A private invite must be configured before enabling authenticated co-op.
@@ -2046,7 +2048,11 @@ def integrate():
     import shutil
     seed_preferences()
     seed_application_preferences()
-    prepare_break_reminders()
+    try:
+        prepare_break_reminders()
+    except (OSError, ValueError, RecursionError):
+        # A parser error can quote a private invite. Keep the rest of the session available.
+        print(f"desktopctl: could not prepare {CONFIG / 'breakd/config.toml'}", file=sys.stderr)
     for template, executable in (
         ("native-host.json", "chatgpt-dictate-audio-duck-host"),
         ("project-picker-native-host.json", "project-picker-host"),
