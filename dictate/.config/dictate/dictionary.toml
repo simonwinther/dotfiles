@@ -11,6 +11,8 @@ terms = [
   "modality", "missing modality", "held-out modality", "modality dropout",
   "synthesis", "cross-modality", "cross-modality synthesis",
   "evaluation", "SSIM", "PSNR",
+  "wavelet", "wavelets", "wavelet transform", "discrete wavelet transform",
+  "wavelet decomposition", "wavelet coefficients", "Haar wavelet",
   "FLAIR hyperintensity", "hyperintense", "hypointense",
   "peritumoral edema", "enhancing tumor", "tumor core",
 ]
@@ -84,6 +86,8 @@ terms = [
 "pyarrow" = "PyArrow"
 
 # Technical phrases. Avoid changing ordinary words like "torch" or "sequel".
+"wave width" = "wavelet"
+"wave widths" = "wavelets"
 "gradient decent" = "gradient descent"
 "back propagation" = "backpropagation"
 "over fitting" = "overfitting"
