@@ -58,6 +58,12 @@ fn menu(id: &str, label: &str, entries: Vec<Entry>) -> Menu {
 }
 pub fn build(s: &Snapshot) -> Menu {
     let mut displays = vec![];
+    if s.displays.can_arrange() {
+        let mut editor = Entry::info("arrange", "Arrange", "Drag displays into position", "󰍹");
+        editor.enabled = true;
+        editor.active = s.displays.custom;
+        displays.push(editor);
+    }
     if s.displays.switchable {
         let mut positions = vec![];
         for position in Position::ALL {
@@ -81,6 +87,17 @@ pub fn build(s: &Snapshot) -> Menu {
             menu("laptop-position", "Laptop Position", positions),
             "󰌢",
         ));
+    }
+    if s.displays.custom {
+        let mut reset = Entry::action(
+            "reset-layout",
+            "Forget layout",
+            "Forget saved positions",
+            "󰍹",
+            Action::ResetLayout,
+        );
+        reset.close = true;
+        displays.push(reset);
     }
     for m in &s.displays.monitors {
         let mut e = Entry::info(

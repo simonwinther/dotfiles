@@ -1,9 +1,10 @@
 pub mod config;
+mod displays;
 pub mod menu;
 use crate::{
     audio::{self, AudioAction, AudioState},
     bluetooth::{self, BluetoothAction, BluetoothState},
-    monitors::{self, DisplayState, Position},
+    monitors::{self, DisplayState, Position, arrange::Arrangement},
     power::{self, PowerState},
     profiles::Preferences,
 };
@@ -27,6 +28,8 @@ use tokio::{
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     Layout { position: Position },
+    Arrange { tiles: Arrangement },
+    ResetLayout,
     Cycle,
     Audio { action: AudioAction },
     Bluetooth { action: BluetoothAction },
@@ -133,73 +136,6 @@ struct Manager {
     audio_client: Option<audio::Client>,
 }
 impl Manager {
-    async fn displays(&mut self) -> Result<()> {
-        let ms = monitors::ipc::discover().await?;
-        self.state.displays.monitors = ms.clone();
-        let setup = monitors::setup_key(&ms);
-        let position = setup
-            .as_ref()
-            .and_then(|k| self.preferences.layouts.get(k))
-            .copied()
-            .unwrap_or_default();
-        let switchable = self.config.laptop
-            && ms.len() == 2
-            && ms.iter().filter(|m| m.internal()).count() == 1
-            && setup.is_some();
-        let fixed = monitors::fixed_plan(&self.config.fixed_profiles, &ms);
-        let (profile, rules) = match fixed {
-            Ok(Some(p)) => p,
-            Ok(None) if switchable => (
-                "Laptop + external".into(),
-                monitors::configured_laptop_plan(
-                    &ms,
-                    position,
-                    self.config.internal_scale,
-                    &self.config.laptop_preferences,
-                )?,
-            ),
-            Ok(None) if self.config.laptop && ms.len() == 1 && ms[0].internal() => {
-                let mut rule = monitors::current_rule(&ms[0]);
-                rule.scale = self.config.internal_scale;
-                ("Laptop panel".into(), vec![rule])
-            }
-            Ok(None) => ("Safe fallback".into(), monitors::fallback_plan(&ms)),
-            Err(e) => {
-                self.state.displays = DisplayState {
-                    monitors: ms,
-                    profile: "Unapplied profile".into(),
-                    setup,
-                    diagnostic: Some(e.to_string()),
-                    ..Default::default()
-                };
-                return Ok(());
-            }
-        };
-        let fingerprint = serde_json::to_string(&(&setup, &rules))?;
-        let mut diagnostic = self.preferences_error.clone();
-        if setup.is_none() && ms.len() > 1 {
-            diagnostic=Some("Displays have indistinguishable identifiers; preserving their layout. Add unique EDIDs/serials before saving preferences.".into());
-        }
-        if self.rejected.as_ref() == Some(&fingerprint) {
-            diagnostic = self.state.displays.diagnostic.clone().or(diagnostic);
-        }
-        if self.rejected.as_ref() != Some(&fingerprint)
-            && !rules.is_empty()
-            && let Err(e) = monitors::ipc::apply(&rules, &ms).await
-        {
-            diagnostic = Some(e.to_string());
-            self.rejected = Some(fingerprint);
-        }
-        self.state.displays = DisplayState {
-            monitors: monitors::ipc::discover().await.unwrap_or(ms),
-            profile,
-            setup,
-            position: if switchable { Some(position) } else { None },
-            switchable,
-            diagnostic,
-        };
-        Ok(())
-    }
     async fn audio(&mut self) {
         audio::settle(&mut self.audio_changes).await;
         let Some(client) = &self.audio_client else {
@@ -243,45 +179,11 @@ impl Manager {
     async fn action(&mut self, action: Action) -> Result<()> {
         self.state.message = None;
         match action {
-            Action::Layout { position } => {
-                ensure!(
-                    self.config.monitors && self.state.displays.switchable,
-                    "this monitor setup has one fixed arrangement"
-                );
-                ensure!(
-                    self.preferences_error.is_none(),
-                    "repair the preferences file before saving a new layout"
-                );
-                let ms = monitors::ipc::discover().await?;
-                let setup = monitors::setup_key(&ms)
-                    .context("ambiguous monitor identities; cannot save layout")?;
-                ensure!(
-                    self.state.displays.setup.as_ref() == Some(&setup),
-                    "displays changed; select the layout again"
-                );
-                let plan = monitors::configured_laptop_plan(
-                    &ms,
-                    position,
-                    self.config.internal_scale,
-                    &self.config.laptop_preferences,
-                )?;
-                monitors::ipc::apply(&plan, &ms).await?;
-                let mut preferences = self.preferences.clone();
-                preferences.version = 1;
-                preferences.layouts.insert(setup, position);
-                preferences.save()?;
-                self.preferences = preferences;
-                self.rejected = None;
-                self.displays().await?;
-            }
-            Action::Cycle => {
-                let position = self
-                    .state
-                    .displays
-                    .position
-                    .context("no laptop layouts for this setup")?
-                    .next();
-                Box::pin(self.action(Action::Layout { position })).await?;
+            Action::Layout { .. }
+            | Action::Cycle
+            | Action::Arrange { .. }
+            | Action::ResetLayout => {
+                self.change_layout(action).await?;
             }
             Action::Audio { action } => {
                 ensure!(self.config.audio, "audio module disabled");

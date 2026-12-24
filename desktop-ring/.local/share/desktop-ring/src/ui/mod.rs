@@ -1,3 +1,4 @@
+mod arrange;
 mod geometry;
 mod icons;
 use crate::core::{
@@ -20,6 +21,7 @@ use std::{
 
 struct View {
     root: Menu,
+    displays: crate::monitors::DisplayState,
     path: Vec<String>,
     selected: Option<String>,
     previous: Option<String>,
@@ -60,6 +62,7 @@ impl View {
     }
     fn update(&mut self, snapshot: Snapshot) {
         self.root = menu::paged(&menu::build(&snapshot));
+        self.displays = snapshot.displays;
         self.message = snapshot.message;
         // Drop navigation levels whose hardware disappeared, preserving all surviving levels.
         let mut menu = &self.root;
@@ -502,6 +505,15 @@ fn choose(
     if !entry.enabled {
         return;
     }
+    if entry.id == "arrange" && view.borrow().current().id == "displays" {
+        let v = view.borrow();
+        if let Err(e) = arrange::open(window, area, &v.displays, &v.theme) {
+            drop(v);
+            view.borrow_mut().message = Some(e.to_string());
+            area.queue_draw();
+        }
+        return;
+    }
     if entry.submenu.is_some() {
         let mut v = view.borrow_mut();
         v.path.push(entry.id);
@@ -707,6 +719,7 @@ fn open(app: &gtk::Application, theme: Theme) -> Result<()> {
     window.set_child(Some(&area));
     let view = Rc::new(RefCell::new(View {
         root: menu::paged(&menu::build(&initial.snapshot)),
+        displays: initial.snapshot.displays,
         path: vec![],
         selected: None,
         previous: None,
@@ -780,6 +793,13 @@ fn open(app: &gtk::Application, theme: Theme) -> Result<()> {
     let a = area.clone();
     let w = window.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
+        if !a.is_mapped() {
+            if key == gdk::Key::Escape {
+                w.close();
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
         match key {
             gdk::Key::Escape => w.close(),
             gdk::Key::BackSpace | gdk::Key::Left => back(&v, &a, &w),
