@@ -1,0 +1,13 @@
+[package]
+name = "desktop-ring-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+desktop-ring = { path = ".." }
+gtk = { package = "gtk4", version = "=0.9.7", features = ["v4_14"] }
+gtk4-layer-shell = "=0.5.0"
+pangocairo = "0.20"
+serde_json = "1.0"

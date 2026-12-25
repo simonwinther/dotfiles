@@ -12,7 +12,7 @@ cluster: 22/11/2026
 code: 12/12/2026
 deployment: 17/11/2026
 desktop-bar: 19/12/2026
-desktop-ring: 24/12/2026
+desktop-ring: 26/12/2026
 desktop-search: 19/12/2026
 desktop-settings: 05/12/2026
 desktop-tools: 19/12/2026
@@ -22,7 +22,7 @@ file-picker: 19/12/2026
 ghostty: 16/12/2026
 git: 25/11/2026
 hendrix: 22/11/2026
-hypr: 16/12/2026
+hypr: 24/12/2026
 iphone-transfer: 18/11/2026
 lazygit: 13/12/2026
 mako: 16/11/2026

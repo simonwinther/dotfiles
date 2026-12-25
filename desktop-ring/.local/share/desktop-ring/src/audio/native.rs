@@ -1,11 +1,12 @@
 //! One libpulse context for discovery, actions, and subscriptions. Only this
 //! worker and libpulse's locked event thread ever access native objects.
 use super::{AudioAction, AudioState, Device};
+use crate::core::DeviceKind;
 use anyhow::{Context as _, Result, bail, ensure};
 use libpulse_binding::{
     callbacks::ListResult,
     context::{Context, FlagSet, State, subscribe::InterestMaskSet},
-    def::PortAvailable,
+    def::{DevicePortType, PortAvailable},
     mainloop::threaded::Mainloop,
     operation::Operation,
     proplist::Proplist,
@@ -326,9 +327,12 @@ impl Connection {
                             &info.proplist,
                             &info.volume,
                             info.mute,
-                            info.active_port
-                                .as_ref()
-                                .is_none_or(|p| p.available != PortAvailable::No),
+                            info.active_port.as_ref().map(|p| Port {
+                                label: p.description.as_deref().unwrap_or(""),
+                                kind: p.r#type,
+                                available: p.available != PortAvailable::No,
+                            }),
+                            DeviceKind::Speaker,
                         ));
                         return;
                     }
@@ -354,9 +358,12 @@ impl Connection {
                                 &info.proplist,
                                 &info.volume,
                                 info.mute,
-                                info.active_port
-                                    .as_ref()
-                                    .is_none_or(|p| p.available != PortAvailable::No),
+                                info.active_port.as_ref().map(|p| Port {
+                                    label: p.description.as_deref().unwrap_or(""),
+                                    kind: p.r#type,
+                                    available: p.available != PortAvailable::No,
+                                }),
+                                DeviceKind::Microphone,
                             ));
                         }
                         return;
@@ -374,6 +381,7 @@ impl Connection {
             for device in devices.iter_mut() {
                 device.active = device.name == default;
             }
+            distinguish(devices);
             devices.sort_by(|a, b| a.label.cmp(&b.label));
         }
         Ok(AudioState {
@@ -393,6 +401,7 @@ impl Connection {
     ) -> Result<()> {
         let (AudioAction::Select { input, .. }
         | AudioAction::Volume { input, .. }
+        | AudioAction::Level { input, .. }
         | AudioAction::Mute { input }) = action;
         let devices = if *input {
             &state.inputs
@@ -417,7 +426,10 @@ impl Connection {
             !device.name.is_empty() && !device.name.contains('\0'),
             "invalid audio device name"
         );
-        if matches!(action, AudioAction::Volume { .. }) {
+        if matches!(
+            action,
+            AudioAction::Volume { .. } | AudioAction::Level { .. }
+        ) {
             ensure!(
                 (1..=32).contains(&device.channels),
                 "invalid audio channel count"
@@ -449,8 +461,15 @@ impl Connection {
                     !muted,
                     Some(Box::new(done)),
                 ),
-                AudioAction::Volume { input, delta } => {
-                    let percent = (i64::from(device.volume) + i64::from(*delta)).clamp(0, 100);
+                AudioAction::Volume { .. } | AudioAction::Level { .. } => {
+                    let percent = match action {
+                        AudioAction::Volume { delta, .. } => {
+                            i64::from(device.volume) + i64::from(*delta)
+                        }
+                        AudioAction::Level { percent, .. } => i64::from(*percent),
+                        _ => unreachable!(),
+                    }
+                    .clamp(0, 100);
                     let mut volume = ChannelVolumes::default();
                     volume.set(
                         device.channels,
@@ -474,6 +493,20 @@ impl Connection {
                 }
             }
         })?;
+        if device.muted && matches!(action, AudioAction::Level { .. }) {
+            self.call(mail, deadline, |context, tx, id| {
+                let done = Some(Box::new(success(tx, id)) as Box<dyn FnMut(bool)>);
+                if *input {
+                    context
+                        .introspect()
+                        .set_source_mute_by_name(&device.name, false, done)
+                } else {
+                    context
+                        .introspect()
+                        .set_sink_mute_by_name(&device.name, false, done)
+                }
+            })?;
+        }
         if move_streams && matches!(action, AudioAction::Select { .. }) {
             self.move_streams(mail, deadline, *input, &device.name)?;
         }
@@ -691,13 +724,54 @@ fn movable(props: &Proplist) -> bool {
     props.get_str("media.role").as_deref() != Some("filter")
         && props.get_str("node.virtual").as_deref() != Some("true")
 }
+struct Port<'a> {
+    label: &'a str,
+    kind: DevicePortType,
+    available: bool,
+}
+fn kind(props: &Proplist, port: Option<&Port>, fallback: DeviceKind) -> DeviceKind {
+    let form = ["device.form-factor", "device.form_factor"]
+        .iter()
+        .find_map(|key| props.get_str(key));
+    match form.as_deref() {
+        Some("headphone") => return DeviceKind::Headphones,
+        Some("headset" | "hands-free") => return DeviceKind::Headset,
+        _ => {}
+    }
+    match port.map(|p| p.kind) {
+        Some(DevicePortType::Headphones | DevicePortType::Earpiece) => DeviceKind::Headphones,
+        Some(DevicePortType::Headset | DevicePortType::Handsfree) => DeviceKind::Headset,
+        Some(DevicePortType::HDMI | DevicePortType::TV) => DeviceKind::Display,
+        _ if props.get_str("device.bus").as_deref() == Some("usb") => DeviceKind::Usb,
+        _ => fallback,
+    }
+}
+// Built-in cards are named after their chip; their active port says what is heard.
+fn everyday_name(label: &str, props: &Proplist, port: Option<&Port>) -> String {
+    let built_in = props.get_str("device.bus").as_deref() == Some("pci");
+    port.filter(|p| built_in && !p.label.is_empty())
+        .map(|p| p.label.to_owned())
+        .or_else(|| props.get_str("device.description"))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| label.into())
+}
+/// Devices that share an everyday name fall back to their full, distinct labels.
+fn distinguish(devices: &mut [Device]) {
+    let names: Vec<_> = devices.iter().map(|d| d.short_label.clone()).collect();
+    for device in devices {
+        if names.iter().filter(|n| **n == device.short_label).count() > 1 {
+            device.short_label.clone_from(&device.label);
+        }
+    }
+}
 fn describe(
     name: &str,
     label: &str,
     props: &Proplist,
     volume: &ChannelVolumes,
     muted: bool,
-    available: bool,
+    port: Option<Port>,
+    fallback: DeviceKind,
 ) -> Device {
     let persistent = [
         "device.serial",
@@ -709,21 +783,13 @@ fn describe(
     .find_map(|key| props.get_str(key))
     .unwrap_or_else(|| name.into());
     let profile = props.get_str("device.profile.name").unwrap_or_default();
-    let nick = props.get_str("node.nick").unwrap_or_default();
-    let profile_label = props
-        .get_str("device.profile.description")
-        .unwrap_or_default();
     Device {
         name: name.into(),
         identity: serde_json::to_string(&(persistent, profile, name)).unwrap(),
         label: label.into(),
-        short_label: if label.chars().count() > 32 && !nick.is_empty() && !profile_label.is_empty()
-        {
-            format!("{nick}\n{profile_label}")
-        } else {
-            label.into()
-        },
-        available,
+        short_label: everyday_name(label, props, port.as_ref()),
+        kind: kind(props, port.as_ref(), fallback),
+        available: port.is_none_or(|p| p.available),
         active: false,
         muted,
         volume: (f64::from(volume.max().0) / f64::from(Volume::NORMAL.0) * 100.0).round() as u32,
@@ -742,10 +808,8 @@ mod tests {
         props
             .set_str("device.profile.name", "analog-stereo")
             .unwrap();
-        props.set_str("node.nick", "USB Audio").unwrap();
-        props
-            .set_str("device.profile.description", "Analog Stereo")
-            .unwrap();
+        props.set_str("device.bus", "usb").unwrap();
+        props.set_str("device.description", "USB Audio").unwrap();
         let mut volume = ChannelVolumes::default();
         volume.set(2, Volume(32768));
         let first = describe(
@@ -754,20 +818,69 @@ mod tests {
             &props,
             &volume,
             true,
-            false,
+            Some(Port {
+                label: "Analog Output",
+                kind: DevicePortType::Analog,
+                available: false,
+            }),
+            DeviceKind::Speaker,
         );
         assert_eq!(first.volume, 50);
         assert_eq!(first.channels, 2);
         assert!(first.muted && !first.available);
-        assert_eq!(first.short_label, "USB Audio\nAnalog Stereo");
+        assert_eq!(first.short_label, "USB Audio");
+        assert_eq!(first.kind, DeviceKind::Usb);
         assert_eq!(
             first.identity,
             "[\"serial-1\",\"analog-stereo\",\"usb-stable\"]"
         );
         // Temporary server indices are absent from the device model.
-        let second = describe("usb-stable", "New label", &props, &volume, false, true);
+        let second = describe(
+            "usb-stable",
+            "New label",
+            &props,
+            &volume,
+            false,
+            None,
+            DeviceKind::Speaker,
+        );
         assert_eq!(first.identity, second.identity);
         assert!(second.available);
+    }
+
+    #[test]
+    fn built_in_devices_use_port_names_until_two_devices_would_share_one() {
+        let mut props = Proplist::new().unwrap();
+        props.set_str("device.bus", "pci").unwrap();
+        props
+            .set_str("device.description", "Ryzen HD Audio")
+            .unwrap();
+        let device = |name: &str, port, kind| {
+            let port = Port {
+                label: port,
+                kind,
+                available: true,
+            };
+            describe(
+                name,
+                &format!("Chip {name}"),
+                &props,
+                &ChannelVolumes::default(),
+                false,
+                Some(port),
+                DeviceKind::Speaker,
+            )
+        };
+        let mut devices = [
+            device("a", "Speakers", DevicePortType::Speaker),
+            device("b", "HDMI / DisplayPort", DevicePortType::HDMI),
+            device("c", "HDMI / DisplayPort", DevicePortType::HDMI),
+        ];
+        assert_eq!(devices[0].kind, DeviceKind::Speaker);
+        assert_eq!(devices[1].kind, DeviceKind::Display);
+        distinguish(&mut devices);
+        let names = devices.map(|d| d.short_label);
+        assert_eq!(names, ["Speakers", "Chip b", "Chip c"]);
     }
 
     #[test]

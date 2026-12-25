@@ -1,6 +1,7 @@
 use desktop_ring::{
-    core::{Snapshot, menu},
+    core::{Action, Snapshot, config::Config, menu},
     monitors::*,
+    power::PowerAction,
 };
 fn screen(name: &str, model: &str, serial: &str, w: u32, h: u32, scale: f64) -> Monitor {
     Monitor {
@@ -257,47 +258,85 @@ fn independent_setups_keep_independent_preferences() {
 fn fixed_desktop_has_no_layout_actions_but_keeps_universal_menu() {
     let mut s = Snapshot::default();
     s.displays.profile = "Desk".into();
-    let m = menu::build(&s);
-    assert_eq!(m.entries.len(), 5);
-    assert!(
-        m.entries[0]
-            .submenu
-            .as_ref()
-            .unwrap()
-            .entries
-            .iter()
-            .all(|e| e.id != "laptop-position")
+    let m = menu::build(&s, &Config::default());
+    let ids: Vec<_> = m.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["displays", "audio-output", "audio-input", "bluetooth"]
     );
+    assert!(m.entries[0].submenu().unwrap().entries.is_empty());
 }
 #[test]
-fn sleep_is_nested_and_unavailable_hardware_cannot_be_selected() {
+fn displays_open_the_editor_directly_when_it_is_the_only_choice() {
+    let mut s = Snapshot::default();
+    s.displays.setup = Some("desk".into());
+    s.displays.monitors = vec![
+        screen("DP-1", "A", "1", 2560, 1440, 1.0),
+        screen("DP-2", "B", "2", 2560, 1440, 1.0),
+    ];
+    let displays = menu::build(&s, &Config::default()).entries.remove(0);
+    assert!(matches!(displays.choice, menu::Choice::Arrange));
+    s.displays.switchable = true;
+    s.displays.position = Some(Position::Below);
+    let displays = menu::build(&s, &Config::default()).entries.remove(0);
+    let entries = &displays.submenu().unwrap().entries;
+    let active: Vec<_> = entries.iter().filter(|e| e.active).collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].label, "Below");
+}
+#[test]
+fn a_connecting_device_never_holds_back_locking() {
     let mut s = Snapshot::default();
     s.power.available = true;
-    let m = menu::build(&s);
-    let system = m
-        .entries
-        .iter()
-        .find(|e| e.id == "system")
-        .unwrap()
-        .submenu
-        .as_ref()
-        .unwrap();
-    assert_eq!(system.entries[0].label, "Sleep");
-    assert!(!system.entries[0].enabled);
     s.power.can_suspend = true;
-    let m = menu::build(&s);
-    let system = m
-        .entries
+    s.busy = Some("/org/bluez/hci0/dev_1".into());
+    assert!(system(&s).iter().all(|e| e.enabled));
+    s.busy = Some(PowerAction::Restart.label().into());
+    assert!(system(&s).iter().all(|e| !e.enabled));
+}
+fn system(s: &Snapshot) -> Vec<menu::Entry> {
+    let m = menu::build(s, &Config::default());
+    let system = m.entries.iter().find(|e| e.id == "system").unwrap();
+    system.submenu().unwrap().entries.clone()
+}
+#[test]
+fn only_actions_that_end_the_session_ask_for_confirmation() {
+    let mut s = Snapshot::default();
+    s.power.available = true;
+    let entries = system(&s);
+    let asks: Vec<_> = entries
         .iter()
-        .find(|e| e.id == "system")
-        .unwrap()
-        .submenu
-        .as_ref()
-        .unwrap();
-    assert!(system.entries[0].enabled && system.entries[0].close);
+        .map(|e| match &e.choice {
+            menu::Choice::Run {
+                confirm,
+                close: true,
+                ..
+            } => (e.label.as_str(), *confirm),
+            other => panic!("{}: {other:?}", e.label),
+        })
+        .collect();
+    assert_eq!(
+        asks,
+        [
+            ("Lock", false),
+            ("Sleep", false),
+            ("Log out", true),
+            ("Restart", true),
+            ("Shut down", true),
+        ]
+    );
+    assert!(!entries[1].enabled, "sleep needs a verified lock");
+    s.power.can_suspend = true;
+    let entries = system(&s);
+    assert!(entries[1].enabled);
     assert!(matches!(
-        system.entries[0].action,
-        Some(desktop_ring::core::Action::Suspend)
+        entries[1].choice,
+        menu::Choice::Run {
+            action: Action::Power {
+                action: PowerAction::Sleep
+            },
+            ..
+        }
     ));
 }
 #[test]
@@ -306,15 +345,23 @@ fn menu_pagination_preserves_all_entries() {
         id: "root".into(),
         label: "test".into(),
         entries: (0..30)
-            .map(|i| menu::Entry::info(&i.to_string(), "device", "", "x"))
+            .map(|i| {
+                menu::Entry::new(
+                    &i.to_string(),
+                    "device",
+                    menu::Symbol::Bluetooth,
+                    menu::Choice::Nothing,
+                )
+            })
             .collect(),
+        ..Default::default()
     };
     let mut p = menu::paged(&m);
     let mut count = 0;
     loop {
         assert!(p.entries.len() <= 8);
-        count += p.entries.iter().filter(|e| e.submenu.is_none()).count();
-        if let Some(next) = p.entries.iter().find_map(|e| e.submenu.clone()) {
+        count += p.entries.iter().filter(|e| e.submenu().is_none()).count();
+        if let Some(next) = p.entries.iter().find_map(|e| e.submenu().cloned()) {
             p = next;
         } else {
             break;
@@ -340,6 +387,8 @@ fn every_device_submenu_is_paginated_and_keeps_each_device_once() {
             label: format!("Headset {i}"),
             connected: i == 0,
             audio: true,
+            kind: Default::default(),
+            battery: None,
         });
         devices.push(path);
     }
@@ -362,13 +411,13 @@ fn every_device_submenu_is_paginated_and_keeps_each_device_once() {
         assert!(m.entries.len() <= 8, "{}: {}", m.id, m.entries.len());
         for e in &m.entries {
             ids.push(e.id.clone());
-            if let Some(submenu) = &e.submenu {
+            if let Some(submenu) = e.submenu() {
                 visit(submenu, ids);
             }
         }
     }
     let mut ids = vec![];
-    visit(&menu::paged(&menu::build(&s)), &mut ids);
+    visit(&menu::paged(&menu::build(&s, &Config::default())), &mut ids);
     for device in &devices {
         assert_eq!(ids.iter().filter(|id| *id == device).count(), 1, "{device}");
     }

@@ -1,0 +1,26 @@
+#compdef desktop-ring
+
+local -a commands entries
+commands=(
+  'menu:open the ring, one of its menus, or a search'
+  'run:choose an entry'
+  'list:every entry with its address'
+  'status:everything the ring knows, as JSON'
+  'config:the configuration with its defaults, as JSON'
+  'layout:arrange the screens'
+  'cycle:next arrangement of the screens'
+  'rescan:look for displays and devices again'
+)
+if (( CURRENT == 2 )); then
+  _describe -t commands 'command' commands
+elif (( CURRENT == 3 )); then
+  case $words[2] in
+    menu|run)
+      # Two spaces separate an address from what is known about the entry.
+      entries=(${(f)"$(desktop-ring list 2>/dev/null | sed -E 's/:/\\:/g; s/ {2,}/:/')"})
+      [[ $words[2] == menu ]] && entries+=('/:search the ring' ',:try a package')
+      _describe -t entries 'entry' entries
+      ;;
+    layout) compadd left right below ;;
+  esac
+fi

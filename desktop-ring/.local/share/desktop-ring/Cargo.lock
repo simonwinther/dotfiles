@@ -139,15 +139,25 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
- "gtk4",
- "gtk4-layer-shell",
  "libpulse-binding",
- "pangocairo",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
  "zbus",
+]
+
+[[package]]
+name = "desktop-ring-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "desktop-ring",
+ "gtk4",
+ "gtk4-layer-shell",
+ "pangocairo",
+ "serde_json",
 ]
 
 [[package]]

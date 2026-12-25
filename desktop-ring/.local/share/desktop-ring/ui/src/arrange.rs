@@ -1,5 +1,10 @@
-use super::{Theme, blend, color, rgb, text};
-use crate::{
+use super::{
+    Theme,
+    geometry::Rect,
+    paint::{Palette, Style, Text, blend, rgb},
+};
+use anyhow::Result;
+use desktop_ring::{
     core::{self, Action, Request},
     monitors::{
         DisplayState, Monitor,
@@ -7,7 +12,6 @@ use crate::{
         current_rule,
     },
 };
-use anyhow::Result;
 use gtk::{cairo, gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{cell::RefCell, rc::Rc};
@@ -83,9 +87,18 @@ fn draw(
     ms: &[Monitor],
     theme: &Theme,
 ) {
-    let bg = color(&theme.background);
-    let fg = color(&theme.foreground);
-    let accent = color(&theme.accent);
+    let palette = Palette::new(theme);
+    let (bg, fg, accent) = (palette.background, palette.foreground, palette.accent);
+    let text = |label: &str, size: f64, y: f64, x: f64, width: f64| {
+        let style = Style {
+            font: &theme.font,
+            size,
+            weight: gtk::pango::Weight::Normal,
+            lines: 1,
+        };
+        let bounds = Rect::centered(x, y, width, size * 1.4);
+        Text::new(&area.pango_context(), label, style, bounds).draw(cr);
+    };
     let canvas = editor
         .drag
         .as_ref()
@@ -125,33 +138,16 @@ fn draw(
         let _ = cr.stroke();
         let show_label = w >= 80.0 && h >= 62.0;
         rgb(cr, ink, 1.0);
-        text(
-            area,
-            cr,
-            &(i + 1).to_string(),
-            &theme.font,
-            32.0_f64.min(h * 0.44),
-            cx,
-            cy - if show_label { 8.0 } else { 0.0 },
-            w - 8.0,
-            1,
-        );
+        let raised = if show_label { 8.0 } else { 0.0 };
+        let number = (i + 1).to_string();
+        text(&number, 32.0_f64.min(h * 0.44), cy - raised, cx, w - 8.0);
         if show_label {
-            text(
-                area,
-                cr,
-                if ms[i].internal() {
-                    "Laptop"
-                } else {
-                    &ms[i].name
-                },
-                &theme.font,
-                12.0,
-                cx,
-                cy + 16.0,
-                w - 10.0,
-                1,
-            );
+            let name = if ms[i].internal() {
+                "Laptop"
+            } else {
+                &ms[i].name
+            };
+            text(name, 12.0, cy + 16.0, cx, w - 10.0);
         }
     }
 }
@@ -188,11 +184,11 @@ fn identify(ms: &[Monitor]) {
     }
 }
 
-fn style(panel: &gtk::Box, theme: &Theme) {
-    let css = gtk::CssProvider::new();
+pub(super) fn css(theme: &Theme) -> String {
     let (bg, fg, accent) = (&theme.background, &theme.foreground, &theme.accent);
-    css.load_from_string(&format!("
-        .ring-shade {{ background: rgba(0,0,0,0.42); }}
+    let font = &theme.font;
+    format!("
+        .ring-editor, window.ring-number {{ font-family: '{font}'; }}
         .ring-editor {{ background: {bg}; color: {fg}; padding: 26px; border-radius: 20px;
             border: 1px solid alpha({fg},0.25); box-shadow: 0 16px 48px rgba(0,0,0,0.30); }}
         .ring-editor .heading {{ font-size: 21px; font-weight: bold; }}
@@ -206,16 +202,11 @@ fn style(panel: &gtk::Box, theme: &Theme) {
         .ring-editor button.primary:hover {{ background: mix({accent},{fg},0.25); }}
         .ring-editor button:disabled {{ opacity: 0.45; }}
         window.ring-number {{ border-radius: 16px; font-weight: bold; font-size: 64px; padding: 10px 38px; }}
-    "));
-    gtk::style_context_add_provider_for_display(
-        &panel.display(),
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    ")
 }
 
 pub(super) fn open(
-    window: &gtk::ApplicationWindow,
+    window: &gtk::Window,
     ring: &gtk::DrawingArea,
     state: &DisplayState,
     theme: &Theme,
@@ -232,13 +223,11 @@ pub(super) fn open(
         drag: None,
     }));
     let shade = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    shade.add_css_class("ring-shade");
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 14);
     panel.add_css_class("ring-editor");
     panel.set_halign(gtk::Align::Center);
     panel.set_valign(gtk::Align::Center);
     panel.set_vexpand(true);
-    style(&panel, theme);
     shade.append(&panel);
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let title = gtk::Label::new(Some("Arrange displays"));
@@ -270,12 +259,17 @@ pub(super) fn open(
     panel.append(&status);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let reset = gtk::Button::with_label("Reset");
-    reset.set_hexpand(true);
-    reset.set_halign(gtk::Align::Start);
+    let automatic = gtk::Button::with_label("Use automatic");
+    automatic.set_tooltip_text(Some("Forget the saved positions of these displays"));
+    automatic.set_visible(state.custom);
+    let space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    space.set_hexpand(true);
     let cancel = gtk::Button::with_label("Cancel");
     let apply = gtk::Button::with_label("Apply");
     apply.add_css_class("primary");
     actions.append(&reset);
+    actions.append(&automatic);
+    actions.append(&space);
     actions.append(&cancel);
     actions.append(&apply);
     panel.append(&actions);
@@ -355,46 +349,44 @@ pub(super) fn open(
             ring.grab_focus();
         }
     });
-    let (w, controls) = (window.downgrade(), panel.downgrade());
+    let submit = {
+        let (window, panel) = (window.downgrade(), panel.downgrade());
+        move |action: Action| {
+            let (window, panel, status) = (window.clone(), panel.clone(), status.clone());
+            if let Some(panel) = panel.upgrade() {
+                panel.set_sensitive(false);
+            }
+            status.set_label("Applying positions…");
+            glib::spawn_future_local(async move {
+                let request = Request::Act { action };
+                let result = gio::spawn_blocking(move || core::request(&request).map(drop))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not apply positions")));
+                match result {
+                    Ok(()) => {
+                        if let Some(window) = window.upgrade() {
+                            window.close();
+                        }
+                    }
+                    Err(error) => {
+                        status.set_label(&error.to_string());
+                        if let Some(panel) = panel.upgrade() {
+                            panel.set_sensitive(true);
+                        }
+                    }
+                }
+            });
+        }
+    };
+    let forget = submit.clone();
+    automatic.connect_clicked(move |_| forget(Action::ResetLayout));
     apply.connect_clicked(move |_| {
         let tiles = ms
             .iter()
             .zip(&editor.borrow().tiles)
             .map(|(m, tile)| (arrange::key(m), *tile))
             .collect();
-        let request = Request::Act {
-            action: Action::Arrange { tiles },
-        };
-        if let Some(panel) = controls.upgrade() {
-            panel.set_sensitive(false);
-        }
-        status.set_label("Applying positions…");
-        let (w, controls, status) = (w.clone(), controls.clone(), status.clone());
-        glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || -> Result<()> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                let response = rt.block_on(core::client(&request))?;
-                anyhow::ensure!(response.ok, "{}", response.error.unwrap_or_default());
-                Ok(())
-            })
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not apply positions")));
-            match result {
-                Ok(()) => {
-                    if let Some(window) = w.upgrade() {
-                        window.close();
-                    }
-                }
-                Err(e) => {
-                    status.set_label(&e.to_string());
-                    if let Some(panel) = controls.upgrade() {
-                        panel.set_sensitive(true);
-                    }
-                }
-            }
-        });
+        submit(Action::Arrange { tiles });
     });
     window.set_child(Some(&shade));
     identify_button.grab_focus();

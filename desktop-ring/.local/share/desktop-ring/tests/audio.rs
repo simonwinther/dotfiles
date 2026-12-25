@@ -337,6 +337,46 @@ async fn actions_read_back_volume_mute_and_default_through_one_native_connection
 }
 
 #[tokio::test]
+async fn volume_drags_answer_without_settling_and_end_at_the_last_level() {
+    let fixture = Fixture::new(false).await;
+    for input in [false, true] {
+        assert!(fixture.act(AudioAction::Mute { input }).await.ok);
+        let started = Instant::now();
+        for percent in (0..=100).step_by(4) {
+            let result = fixture.act(AudioAction::Level { input, percent }).await;
+            assert!(result.ok, "{:?}", result.error);
+            let audio = result.snapshot.audio;
+            let devices = if input { audio.inputs } else { audio.outputs };
+            let device = devices.iter().find(|d| d.active).unwrap();
+            assert_eq!((device.volume, device.muted), (percent, false));
+        }
+        // Settling takes at least 50 ms, so 26 readbacks would need over a second.
+        assert!(started.elapsed() < Duration::from_millis(700));
+        let result = fixture.act(AudioAction::Level { input, percent: 30 }).await;
+        assert!(result.ok, "{:?}", result.error);
+        let (kind, name) = if input {
+            ("sources", "mic")
+        } else {
+            ("sinks", "speaker")
+        };
+        let devices = fixture.list(kind);
+        let device = devices.iter().find(|d| d["name"] == name).unwrap();
+        assert_eq!(device["mute"], false);
+        for channel in device["volume"].as_object().unwrap().values() {
+            assert_eq!(channel["value_percent"], "30%");
+        }
+    }
+    // The subscription catches up with changes from other programs afterwards.
+    fixture.pactl(&["set-sink-volume", "speaker", "55%"]);
+    fixture
+        .until(|state| {
+            let outputs = &state.snapshot.audio.outputs;
+            outputs.iter().any(|d| d.active && d.volume == 55)
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn subscriptions_track_external_defaults_hotplug_and_disconnected_selections() {
     let fixture = Fixture::new(false).await;
     fixture.pactl(&["set-default-sink", "headset"]);
@@ -413,7 +453,14 @@ async fn stalled_operations_time_out_and_can_reconnect() {
     let start = Instant::now();
     let response = fixture.act(AudioAction::Mute { input: false }).await;
     assert!(!response.ok);
-    assert!(response.error.unwrap().contains("timed out"));
+    // A refresh that happened to be due stalls first, and then no server is left to ask.
+    let error = response.error.unwrap();
+    let expected = ["timed out", "unavailable"];
+    assert!(
+        expected.iter().any(|reason| error.contains(reason)),
+        "{error}\n{}",
+        fixture.log()
+    );
     assert!(start.elapsed() < Duration::from_secs(7));
     assert!(response.snapshot.audio.error.is_some());
     signal(fixture.server.as_ref().unwrap(), "CONT");

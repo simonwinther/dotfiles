@@ -228,17 +228,17 @@ mod tests {
         assert!(rules.is_empty());
         assert_eq!(displays.position, None);
         displays.monitors = ms;
-        let root = menu::build(&Snapshot {
+        let snapshot = Snapshot {
             displays,
             ..Default::default()
-        });
-        let entries = &root.entries[0].submenu.as_ref().unwrap().entries;
-        assert!(entries.iter().any(|e| e.id == "arrange" && e.enabled));
-        assert!(
-            entries
-                .iter()
-                .any(|e| e.id == "laptop-position" && e.enabled)
-        );
+        };
+        let root = menu::build(&snapshot, &Config::default());
+        assert_eq!(root.entries[0].status, "3 screens");
+        // Clockwise from the top, so every preset sits on the side it stands for.
+        let entries = &root.entries[0].submenu().unwrap().entries;
+        let labels: Vec<_> = entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["Arrange", "Right", "Below", "Left"]);
+        assert!(entries.iter().all(|e| e.enabled && !e.active));
     }
 
     #[test]

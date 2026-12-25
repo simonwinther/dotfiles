@@ -166,8 +166,12 @@ mod tests {
         for name in ["crashed", "new", "other"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
-        let stale = UnixListener::bind(root.join("crashed/.socket.sock")).unwrap();
-        drop(stale);
+        let stale = root.join("crashed/.socket.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        // A program that another test is starting holds a copy of the socket until it runs.
+        while std::os::unix::net::UnixStream::connect(&stale).is_ok() {
+            std::thread::yield_now();
+        }
         let active = UnixListener::bind(root.join("new/.socket.sock")).unwrap();
         assert_eq!(
             resolve_socket_dir(&root, Some("crashed")).unwrap(),
