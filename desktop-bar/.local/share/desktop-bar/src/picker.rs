@@ -215,7 +215,8 @@ impl Server {
                             let options: Options = read_message(&mut stream)?;
                             options.validate()?;
                             let (request, answers) = Request::new(options);
-                            sender.send(Update::Picker(request)).map_err(|_| {
+                            let output = crate::modules::workspaces::focused_output();
+                            sender.send(Update::Picker(request, output)).map_err(|_| {
                                 io::Error::new(io::ErrorKind::BrokenPipe, "Desktop closed")
                             })?;
                             let answer = answers

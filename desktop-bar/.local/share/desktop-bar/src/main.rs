@@ -199,7 +199,7 @@ struct App {
     shell: shell::Service,
     modifiers: Modifiers,
     focused_output: Option<String>,
-    scroll: f64,
+    scroll: input::Scroll,
     panel_scroll: input::Scroll,
     drag: Option<Module>,
     audio_drag: Option<(u64, String, String)>,
@@ -380,7 +380,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         shell,
         modifiers: Modifiers::default(),
         focused_output: None,
-        scroll: 0.0,
+        scroll: input::Scroll::default(),
         panel_scroll: input::Scroll::default(),
         drag: None,
         audio_drag: None,
@@ -402,6 +402,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.sync_outputs();
     if menus_only {
         queue.roundtrip(&mut app)?;
+        app.focused_output = modules::workspaces::focused_output();
     }
     if let Some(command) = initial_menu {
         app.command(&command);
@@ -469,14 +470,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl App {
-    /// Samples CPU, memory and disk only while a bar or panel draws them.
+    /// Samples only what a bar or panel currently draws.
     fn sync_metrics_demand(&mut self) {
-        let visible = self.bars.iter().any(|b| !b.minimal && !b.motion)
-            || self
-                .floating
-                .as_ref()
-                .is_some_and(|f| f.panel.kind.shows_system_metrics());
-        self.metrics.show_detailed(visible);
+        let panel = self.floating.as_ref().map(|f| &f.panel.kind);
+        self.metrics.request(modules::Demand {
+            system: self.bars.iter().any(|b| !b.minimal && !b.motion)
+                || panel.is_some_and(Kind::shows_system_metrics),
+            signal: matches!(panel, Some(Kind::Network)),
+        });
     }
     fn controls_kind(&mut self) -> Kind {
         Kind::Shell(Box::new(shell::Model::new(
@@ -507,6 +508,22 @@ impl App {
                     .position(|b| b.view.hover.is_some() && !b.minimal)
             })
             .or_else(|| self.bars.iter().position(|b| !b.minimal))
+    }
+    /// Runs a request from outside the bar on the output that has focus.
+    /// Later navigation stays with the panel, wherever focus moves.
+    fn on_output(&mut self, output: Option<String>, open: impl FnOnce(&mut Self)) {
+        self.focused_output = output;
+        open(self);
+        if let Some(f) = &self.floating {
+            self.focused_output = Some(f.name.clone());
+        }
+    }
+    /// The open panel, unless a request should move it to another output.
+    fn local_panel(&self) -> Option<&Floating> {
+        let target = self.focused_bar().map(|index| &self.bars[index].name);
+        self.floating
+            .as_ref()
+            .filter(|f| !f.panel.closing && Some(&f.name) == target)
     }
     fn command(&mut self, command: &str) {
         if let Some(request) = command.strip_prefix("launcher/") {
@@ -568,10 +585,9 @@ impl App {
             eprintln!("bar-page {page:?}");
         }
         if toggle
-            && self.floating.as_ref().is_some_and(|f| {
-                !f.panel.closing
-                    && matches!(&f.panel.kind, Kind::Shell(model) if model.page == page)
-            })
+            && self
+                .local_panel()
+                .is_some_and(|f| matches!(&f.panel.kind, Kind::Shell(model) if model.page == page))
         {
             self.close();
             return;
@@ -1671,13 +1687,15 @@ impl App {
         }
     }
     fn return_to(&mut self, matches: impl Fn(&Kind) -> bool) -> bool {
-        let Some(f) = self.floating.as_mut().filter(|f| !f.panel.closing) else {
+        let Some(index) = self
+            .local_panel()
+            .and_then(|f| f.parents.iter().rposition(|parent| matches(&parent.kind)))
+        else {
             return false;
         };
-        let Some(index) = f.parents.iter().rposition(|parent| matches(&parent.kind)) else {
-            return false;
-        };
-        f.parents.truncate(index + 1);
+        if let Some(f) = &mut self.floating {
+            f.parents.truncate(index + 1);
+        }
         self.back();
         true
     }
@@ -2072,6 +2090,10 @@ impl App {
                 motion,
             });
         }
+        self.track_workspaces();
+    }
+    /// Reads workspace state only for the outputs that show it.
+    fn track_workspaces(&self) {
         let _ = self.workspaces.send(
             self.bars
                 .iter()
@@ -2079,6 +2101,17 @@ impl App {
                 .map(|b| b.name.clone())
                 .collect(),
         );
+    }
+    /// Drops a panel whose bar has gone, for example with its monitor.
+    fn bars_removed(&mut self) {
+        if self
+            .floating
+            .as_ref()
+            .is_some_and(|f| !self.bars.iter().any(|b| b.name == f.name))
+        {
+            self.floating = None;
+        }
+        self.track_workspaces();
     }
     fn request_all(&mut self) {
         self.request_views(|_| true, true);
@@ -2160,13 +2193,12 @@ impl App {
             );
         let compact_before = compact_source.then(|| render::motion_data_signature(&self.data));
         match update {
-            Update::Picker(request) => {
-                self.show_picker(request);
+            Update::Picker(request, output) => {
+                self.on_output(output, |app| app.show_picker(request));
                 return;
             }
             Update::Command(command, output) => {
-                self.focused_output = output;
-                self.command(&command);
+                self.on_output(output, |app| app.command(&command));
                 return;
             }
             Update::Prompt(request) => {
@@ -2805,7 +2837,7 @@ impl App {
             return;
         }
         self.bars[index].view.hover = module;
-        self.scroll = 0.0;
+        self.scroll = input::Scroll::default();
         self.hover_generation = self.hover_generation.wrapping_add(1);
         if self
             .floating
@@ -2823,6 +2855,11 @@ impl App {
         let name = self.bars[index].name.clone();
         if self.theme.motion() {
             return;
+        }
+        if let Some(Module::Tray(n)) = module
+            && let Some(item) = self.data.tray.get(n)
+        {
+            self.tray.send(TrayAction::Refresh(item.address.clone()));
         }
         if let Some(module) = module {
             let _ = self.handle.insert_source(
@@ -3123,9 +3160,11 @@ impl App {
             Module::Workspace(_) => {
                 let b = &self.bars[index];
                 if b.view.available {
+                    // Motion shows this output's workspaces, Clean all of them.
+                    let scope = if b.motion { 'm' } else { 'e' };
                     modules::workspaces::switch_workspace(
                         &b.name,
-                        &format!("e{notches:+}"),
+                        &format!("{scope}{notches:+}"),
                         b.view.space.as_deref(),
                     );
                 }
@@ -3400,7 +3439,11 @@ impl CompositorHandler for App {
 }
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        let count = self.bars.len();
         self.bars.retain(|b| &b.layer != layer);
+        if self.bars.len() != count {
+            self.bars_removed();
+        }
         if self.floating.as_ref().is_some_and(|f| {
             f.morph.as_ref().is_some_and(|m| &m.backdrop.layer == layer)
                 || matches!(&f.window, FloatingWindow::Overlay(menu) if menu == layer)
@@ -3536,13 +3579,7 @@ impl OutputHandler for App {
         output: wl_output::WlOutput,
     ) {
         self.bars.retain(|b| b.output != output);
-        if self
-            .floating
-            .as_ref()
-            .is_some_and(|f| !self.bars.iter().any(|b| b.name == f.name))
-        {
-            self.floating = None;
-        }
+        self.bars_removed();
     }
 }
 impl SeatHandler for App {
@@ -3954,14 +3991,7 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    let notches = if vertical.discrete != 0 {
-                        vertical.discrete
-                    } else {
-                        self.scroll += vertical.absolute;
-                        let n = (self.scroll / 10.0).trunc() as i32;
-                        self.scroll -= n as f64 * 10.0;
-                        n
-                    };
+                    let notches = self.scroll.steps_every(10.0, vertical);
                     if let Some(m) = module {
                         self.wheel(i, m, notches);
                     }

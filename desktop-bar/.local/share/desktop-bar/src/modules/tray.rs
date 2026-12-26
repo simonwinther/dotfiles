@@ -55,6 +55,8 @@ pub enum Action {
     Menu(String, i32),
     CloseMenu,
     Click(String, i32, u32),
+    /// Reads the title again before it is shown.
+    Refresh(String),
 }
 enum Event {
     Register(String),
@@ -221,7 +223,14 @@ fn run(
     let mut signals = crate::bus::Signals::new(
         &connection,
         &[
-            "type='signal',interface='org.kde.StatusNotifierItem'",
+            // Titles appear only in hover text, which reads them on demand, and
+            // tooltips are never shown. Timers rewrite both every second, so
+            // the bus drops those signals before they wake this process.
+            "type='signal',interface='org.kde.StatusNotifierItem',member='NewIcon'",
+            "type='signal',interface='org.kde.StatusNotifierItem',member='NewAttentionIcon'",
+            "type='signal',interface='org.kde.StatusNotifierItem',member='NewIconThemePath'",
+            "type='signal',interface='org.kde.StatusNotifierItem',member='NewMenu'",
+            "type='signal',interface='org.kde.StatusNotifierItem',member='NewStatus'",
             "type='signal',interface='org.kde.StatusNotifierWatcher'",
             "type='signal',interface='com.canonical.dbusmenu'",
             "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.kde.StatusNotifierItem'",
@@ -350,9 +359,7 @@ fn run(
                     }
                 } else if header.interface().is_some_and(|i| {
                     [ITEM, "org.freedesktop.DBus.Properties"].contains(&i.as_str())
-                }) && member != "NewToolTip"
-                {
-                    // Tooltips are not displayed; hover text comes from the title.
+                }) {
                     let sender = header.sender().map(|v| v.as_str()).unwrap_or("");
                     let mut changed = false;
                     for old in items.iter_mut().filter(|i| {
@@ -409,6 +416,19 @@ fn run(
                         }
                     }
                     Action::CloseMenu => open_menu = None,
+                    Action::Refresh(address) => {
+                        if let Some(old) = items.iter_mut().find(|i| i.address == address) {
+                            let previous = icon_keys.get(&address).map(|key| (&*old, *key));
+                            if let Some((new, key)) =
+                                read_item(&connection, &address, *foreground, previous)
+                                && !same(old, &new)
+                            {
+                                icon_keys.insert(address, key);
+                                *old = new;
+                                send(items.clone());
+                            }
+                        }
+                    }
                     Action::Click(address, id, time) => {
                         if let Some(item) = items.iter().find(|i| i.address == address)
                             && let Some(path) = &item.menu
@@ -776,12 +796,13 @@ mod tests {
 
     struct Fixture {
         symbolic: bool,
+        title: Arc<Mutex<String>>,
     }
     #[zbus::interface(name = "org.kde.StatusNotifierItem")]
     impl Fixture {
         #[zbus(property)]
-        fn title(&self) -> &str {
-            "Fixture"
+        fn title(&self) -> String {
+            self.title.lock().unwrap().clone()
         }
         #[zbus(property)]
         fn status(&self) -> &str {
@@ -886,11 +907,18 @@ mod tests {
         });
         let shows = Arc::new(AtomicUsize::new(0));
         let (clicks, clicked) = mpsc::channel();
+        let title = Arc::new(Mutex::new("Fixture".to_owned()));
         let fixture = zbus::blocking::connection::Builder::session()
             .unwrap()
             .name("org.example.DesktopBarFixture")
             .unwrap()
-            .serve_at("/StatusNotifierItem", Fixture { symbolic: false })
+            .serve_at(
+                "/StatusNotifierItem",
+                Fixture {
+                    symbolic: false,
+                    title: title.clone(),
+                },
+            )
             .unwrap()
             .serve_at(
                 "/Menu",
@@ -964,9 +992,32 @@ mod tests {
             )
             .unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        // A timer rewriting its title stays silent until something shows it.
+        let signal = |member, body: &str| {
+            fixture
+                .emit_signal(None::<&str>, "/StatusNotifierItem", ITEM, member, &(body,))
+                .unwrap();
+        };
+        *title.lock().unwrap() = "4:59 left".into();
+        signal("NewTitle", "");
+        signal("NewToolTip", "");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        client.send(Action::Refresh(items[0].address.clone()));
+        let refreshed = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(refreshed[0].title, "4:59 left");
+        *title.lock().unwrap() = "Done".into();
+        signal("NewStatus", "Active");
+        let updated = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(updated[0].title, "Done");
         fixture
             .object_server()
-            .at("/SymbolicItem", Fixture { symbolic: true })
+            .at(
+                "/SymbolicItem",
+                Fixture {
+                    symbolic: true,
+                    title: title.clone(),
+                },
+            )
             .unwrap();
         watcher
             .call::<_, _, ()>("RegisterStatusNotifierItem", &("/SymbolicItem",))

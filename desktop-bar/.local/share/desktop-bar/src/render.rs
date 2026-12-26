@@ -158,18 +158,37 @@ impl View {
         self.right.snap(self.right.target);
         self.deferred = None;
     }
+    /// Workspaces drawn on this output. Its own ones can be numbered above
+    /// ten, since the compositor gives a new monitor the next unused number.
     pub fn visible_workspaces(&self) -> Vec<i32> {
-        if !self.motion {
-            return (1..=10).collect();
+        let mut visible = if self.motion {
+            vec![]
+        } else {
+            (1..=10).collect()
+        };
+        if self.available {
+            visible.extend(
+                self.occupied
+                    .iter()
+                    .filter(|n| !self.remote.contains_key(n)),
+            );
+            visible.extend((self.active >= 1).then_some(self.active));
         }
-        if !self.available {
-            return vec![];
+        visible.sort_unstable();
+        visible.dedup();
+        visible
+    }
+    fn hash_workspaces(&self, visible: &[i32], hash: &mut impl Hasher) {
+        self.active.hash(hash);
+        self.available.hash(hash);
+        self.left.value.to_bits().hash(hash);
+        self.right.value.to_bits().hash(hash);
+        for n in visible {
+            n.hash(hash);
+            self.occupied.contains(n).hash(hash);
+            self.remote.get(n).hash(hash);
+            self.urgent.contains(n).hash(hash);
         }
-        (1..=10)
-            .filter(|n| {
-                *n == self.active || (self.occupied.contains(n) && !self.remote.contains_key(n))
-            })
-            .collect()
     }
     fn render_motion(
         &mut self,
@@ -191,15 +210,7 @@ impl View {
         let workspaces = self.visible_workspaces();
         let layout = Layout::motion(width, data, t, &workspaces);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        self.active.hash(&mut hash);
-        self.available.hash(&mut hash);
-        self.left.value.to_bits().hash(&mut hash);
-        self.right.value.to_bits().hash(&mut hash);
-        for n in 1..=10 {
-            self.occupied.contains(&n).hash(&mut hash);
-            self.remote.get(&n).hash(&mut hash);
-            self.urgent.contains(&n).hash(&mut hash);
-        }
+        self.hash_workspaces(&workspaces, &mut hash);
         crate::modules::clock::format("%H:%M").hash(&mut hash);
         motion_data_signature(data).hash(&mut hash);
         let signature = hash.finish();
@@ -500,14 +511,10 @@ impl View {
                 value.changed = now;
             }
         }
-        let layout = Layout::build(
-            width,
-            minimal,
-            &self.visible_workspaces(),
-            labels,
-            text,
-            |m| expand.get(&m).copied().unwrap_or(0.0),
-        );
+        let workspaces = self.visible_workspaces();
+        let layout = Layout::build(width, minimal, &workspaces, labels, text, |m| {
+            expand.get(&m).copied().unwrap_or(0.0)
+        });
         let geometry_changed = self.previous_groups != layout.groups;
         let workspace_palette = WorkspacePalette::for_mode(t.light);
         let full = self.force || geometry_changed || self.fade.is_some();
@@ -527,14 +534,7 @@ impl View {
             let mut signature = std::collections::hash_map::DefaultHasher::new();
             self.hover.hash(&mut signature);
             if workspace {
-                self.available.hash(&mut signature);
-                self.left.value.to_bits().hash(&mut signature);
-                self.right.value.to_bits().hash(&mut signature);
-                for n in 1..=10 {
-                    self.occupied.contains(&n).hash(&mut signature);
-                    self.remote.get(&n).hash(&mut signature);
-                    self.urgent.contains(&n).hash(&mut signature);
-                }
+                self.hash_workspaces(&workspaces, &mut signature);
                 if !self.urgent.is_empty() {
                     ((self.started.elapsed().as_secs_f32() * 60.0) as u32).hash(&mut signature);
                 }
@@ -607,7 +607,7 @@ impl View {
             } else {
                 style::clean::group(p, r, t, s);
             }
-            if workspace && self.available && (1..=10).contains(&self.active) {
+            if workspace && self.available && workspaces.contains(&self.active) {
                 let left = layout.workspace.x + 11.0 + self.left.value;
                 let right = layout.workspace.x + 11.0 + self.right.value;
                 let pill = Rect::new(left, 19.0, (right - left).max(18.0), 28.0).scale(s);
@@ -1034,5 +1034,43 @@ mod tests {
         view.snapshot(Some(snapshot));
         assert_eq!(view.visible_workspaces(), [1, 4]);
         assert_eq!(view.left.target, 30.0);
+    }
+    #[test]
+    fn workspaces_above_ten_appear_only_on_the_output_that_owns_them() {
+        let snapshot = Snapshot {
+            active: 14,
+            space: Some("home".into()),
+            occupied: HashSet::from([3, 13, 14, 15]),
+            remote: HashMap::from([(3, 1), (13, 0)]),
+            urgent: HashSet::from([13, 15]),
+        };
+        let mut motion = View::new(true);
+        motion.snapshot(Some(snapshot.clone()));
+        assert_eq!(motion.visible_workspaces(), [14, 15]);
+        assert_eq!(motion.urgent, HashSet::from([15]));
+        let mut clean = View::new(false);
+        clean.snapshot(Some(snapshot.clone()));
+        let expected: Vec<_> = (1..=10).chain([14, 15]).collect();
+        assert_eq!(clean.visible_workspaces(), expected);
+        assert_eq!(clean.left.target, 300.0);
+
+        // Equal strip widths must not hide a change of number.
+        let t = Theme {
+            style: "native-motion".into(),
+            ..Theme::default()
+        };
+        let mut text = Text::new(&t.font).unwrap();
+        let mut p = tiny_skia::Pixmap::new(960, 560).unwrap();
+        let data = crate::sample_data();
+        motion.render(&mut p, &mut text, &data, &t, 960.0, false, 1.0);
+        let before = p.data().to_vec();
+        motion.snapshot(Some(Snapshot {
+            occupied: HashSet::from([14, 16]),
+            remote: HashMap::new(),
+            urgent: HashSet::new(),
+            ..snapshot
+        }));
+        motion.render(&mut p, &mut text, &data, &t, 960.0, false, 1.0);
+        assert_ne!(p.data(), before);
     }
 }
