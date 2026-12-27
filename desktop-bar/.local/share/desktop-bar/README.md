@@ -13,8 +13,8 @@ select outputs by name instead. Menu shortcuts and command-line dialogs open on 
 focused output. Repeating a shortcut there closes its page; using it from another
 output moves the page to that output.
 
-Each output's own workspaces keep their number above ten, as assigned to additional
-monitors. Scrolling over Motion's strip stays within that output's workspaces.
+Each output shows its own workspaces, and scrolling over Motion's strip stays within
+them.
 
 The tenth workspace is labeled `0` while retaining workspace ID 10. Motion's
 compact controls use full-height targets and assign the space between icons to

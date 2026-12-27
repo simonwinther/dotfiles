@@ -158,8 +158,7 @@ impl View {
         self.right.snap(self.right.target);
         self.deferred = None;
     }
-    /// Workspaces drawn on this output. Its own ones can be numbered above
-    /// ten, since the compositor gives a new monitor the next unused number.
+    /// Workspaces drawn on this output.
     pub fn visible_workspaces(&self) -> Vec<i32> {
         let mut visible = if self.motion {
             vec![]
