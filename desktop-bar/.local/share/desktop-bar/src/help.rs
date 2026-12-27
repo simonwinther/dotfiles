@@ -48,6 +48,14 @@ impl Model {
                     Page::Reminder => {
                         vec![("Type", "Minutes and message"), ("Enter", "Set reminder")]
                     }
+                    _ if model.plots() => vec![
+                        ("sin(x), x^2", "Draw functions"),
+                        ("[1, 2]", "Draw a vector"),
+                        ("[2 1; 1 3]", "Draw what a matrix does"),
+                        ("z = x y", "Draw a surface"),
+                        ("Enter", "Open in Plot"),
+                        ("Ctrl O", "Copy the picture"),
+                    ],
                     Page::Search | Page::Apps => vec![
                         ("Ctrl J / K", "Move down / up"),
                         ("Ctrl D / U", "Half a page down / up"),
@@ -55,6 +63,7 @@ impl Model {
                         ("Enter", "Open selection"),
                         ("Ctrl O", "Item and provider actions"),
                         ("Ctrl Y", "Activate and keep open"),
+                        ("plot x^2", "Draw formulas while typing"),
                     ],
                     page if page.gallery() => vec![
                         ("Left / Right", "Browse cards"),

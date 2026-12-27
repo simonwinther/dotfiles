@@ -24,20 +24,24 @@ pub const PROVIDERS: &[&str] = &[
     "unicode",
     "websearch",
     "todo",
+    "plot",
     "providerlist",
     "menus:repositories",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub providers: Vec<String>,
     pub query: String,
+    /// What a provider has to know besides the query.
+    pub mode: String,
 }
 impl Request {
     pub fn launcher(provider: &str, query: &str) -> Self {
         let (provider, query) = if provider.is_empty() || provider == "apps" {
             [
                 ("gh ", "menus:repositories"),
+                ("plot ", "plot"),
                 ("/", "providerlist"),
                 (".", "files"),
                 (":", "symbols"),
@@ -59,6 +63,7 @@ impl Request {
         Self {
             providers: provider.split(',').map(str::to_owned).collect(),
             query: query.into(),
+            ..Default::default()
         }
     }
 }
@@ -73,6 +78,7 @@ pub fn title(provider: &str) -> &str {
         "unicode" => "Unicode",
         "websearch" => "Web search",
         "todo" => "Tasks",
+        "plot" => "Plot",
         "providerlist" => "Search modes",
         "menus:repositories" => "Repositories",
         _ => "Search",
@@ -86,6 +92,7 @@ struct Item {
     text: String,
     subtext: String,
     icon: String,
+    preview: String,
     provider: String,
     actions: Vec<String>,
     state: Vec<String>,
@@ -101,6 +108,7 @@ pub fn action_label(action: &str) -> &str {
         "new_instance" => "Open new instance",
         "opendir" => "Open containing folder",
         "copypath" => "Copy path",
+        "copypicture" => "Copy picture",
         "copyfile" => "Copy file link",
         "runterminal" => "Run in terminal",
         "run_cmd" => "Copy symbol",
@@ -227,6 +235,13 @@ pub fn launcher_entries() -> Vec<Entry> {
             "provider",
             "calc",
         ),
+        (
+            "Quick plot",
+            "Draw functions, vectors and matrices while typing",
+            "󰄪",
+            "provider",
+            "plot",
+        ),
         ("Commands", "Run a command", "󰆍", "provider", "runner"),
         (
             "Symbols and emoji",
@@ -326,10 +341,17 @@ impl Item {
                 query.into(),
             ]
         };
-        let image = std::path::Path::new(&self.icon)
+        let plots = self.provider == "plot";
+        let picture = if plots { &self.preview } else { &self.icon };
+        let image = std::path::Path::new(picture)
             .is_absolute()
-            .then_some(self.icon.clone())
+            .then_some(picture.clone())
             .unwrap_or_default();
+        let category = if plots {
+            self.state.concat()
+        } else {
+            String::new()
+        };
         let icon = match self.provider.as_str() {
             "files" if self.icon == "folder" => "󰉋",
             "files" => "󰈔",
@@ -349,6 +371,7 @@ impl Item {
             detail: self.subtext,
             image,
             icon,
+            category,
             command,
             actions: self.actions,
             action_provider: self.provider,
@@ -432,7 +455,7 @@ pub fn query(request: &Request, cancelled: &impl Fn() -> bool) -> Result<Vec<Ent
     send(
         &mut stream,
         0,
-        &serde_json::json!({"providers":request.providers,"query":request.query,"maxresults":256}),
+        &serde_json::json!({"providers":request.providers,"query":request.query,"mode":request.mode,"maxresults":256}),
     )?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut entries = vec![];
@@ -491,6 +514,7 @@ pub fn activate(arguments: &[String]) -> Result<(), String> {
         provider.as_str(),
         "runner" | "websearch" | "menus:repositories" | "desktopapplications"
     ) || (provider == "files" && matches!(action.as_str(), "open" | "opendir"))
+        || (provider == "plot" && action == "open")
     {
         crate::modules::workspaces::launch_context()
     } else {
@@ -593,6 +617,7 @@ impl Service {
                                         &Request {
                                             providers: vec!["websearch".into()],
                                             query,
+                                            ..Default::default()
                                         },
                                         &cancelled,
                                     ),
@@ -679,14 +704,16 @@ mod tests {
             Request::launcher("apps", "= 1 + 2"),
             Request {
                 providers: vec!["calc".into()],
-                query: "1 + 2".into()
+                query: "1 + 2".into(),
+                ..Default::default()
             }
         );
         assert_eq!(
             Request::launcher("apps", "gh literal-name"),
             Request {
                 providers: vec!["menus:repositories".into()],
-                query: "literal-name".into()
+                query: "literal-name".into(),
+                ..Default::default()
             }
         );
         assert_eq!(Request::launcher("symbols", ":heart").query, ":heart");

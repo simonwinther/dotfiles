@@ -1,0 +1,27 @@
+//! The mathematics behind `plot`: formulas, their values and the geometry of their pictures.
+pub mod algebra;
+pub mod calculus;
+pub mod eval;
+pub mod field;
+pub mod flow;
+pub mod format;
+pub mod functions;
+pub mod geometry;
+pub mod graph;
+pub mod linalg;
+pub mod marks;
+pub mod mask;
+pub mod math;
+pub mod mesh;
+pub mod motion;
+pub mod numeric;
+pub mod polynomial;
+pub mod print;
+pub mod program;
+pub mod raster;
+pub mod sample;
+pub mod sheet;
+pub mod syntax;
+pub mod value;
+pub mod view;
+pub mod write;

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Plot
+Comment=Draw functions, vectors and matrices
+Keywords=graph;function;vector;matrix;math;geogebra;
+Exec=plot %f
+Icon=plot
+Terminal=false
+Categories=Education;Science;Math;
+StartupNotify=true
+StartupWMClass=plot

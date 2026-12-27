@@ -5,13 +5,15 @@ replaces the Go provider service. Both bar styles use the native menu renderer;
 Walker is no longer needed for launcher modes or fallback dialogs.
 
 The backend provides applications, files, PATH commands, calculator results,
-symbols, Unicode, web search, repositories, notifications, Bluetooth and tasks.
+symbols, Unicode, web search, repositories, notifications, Bluetooth, tasks and graphs.
 The calculator uses fend for arithmetic and unit conversions. Its expression
 syntax differs from Qalculate. Each evaluation runs on its own short-lived
 thread with a 256 MiB virtual stack and a 150 ms deadline, so deeply nested or
 long-running expressions return nothing instead of aborting the service. Files are searched with fd on demand; application
 metadata is cached. Nucleo provides Unicode-aware fuzzy scoring with reused
 matcher scratch space and parsed patterns. Device catalogs and authentication reuse the Rust bar.
+Graphs come from one `plot --previews` process, started with the first formula. It leaves after
+20 seconds without work, and takes its pictures with it.
 Configured desktop menus use their existing argument lists.
 
 Clipboard collection uses Wayland data control directly, preferring the ext

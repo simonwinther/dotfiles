@@ -9,6 +9,7 @@ mod events;
 mod fuzzy;
 mod launch;
 mod migration;
+mod plot;
 #[path = "../../../../../desktop-bar/.local/share/desktop-bar/src/process.rs"]
 mod process;
 mod protocol;

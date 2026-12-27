@@ -4,7 +4,7 @@ application-state: 28/10/2026
 applications: 17/11/2026
 background-grid: 28/10/2026
 bash: 22/10/2026
-bin: 19/12/2026
+bin: 27/12/2026
 breakd: 26/10/2026
 chrome: 23/12/2026
 clipboard-picker: 26/12/2026
@@ -13,7 +13,7 @@ code: 12/12/2026
 deployment: 17/11/2026
 desktop-bar: 27/12/2026
 desktop-ring: 26/12/2026
-desktop-search: 19/12/2026
+desktop-search: 27/12/2026
 desktop-settings: 05/12/2026
 desktop-tools: 19/12/2026
 dictate: 19/12/2026
@@ -31,6 +31,7 @@ nvim: 03/12/2026
 obs: 17/11/2026
 oh-my-posh: 22/10/2026
 pdf-picker: 19/12/2026
+plot: 27/12/2026
 roblox-dev: 17/11/2026
 tmux: 21/11/2026
 wallpapers: 22/10/2026

@@ -20,6 +20,7 @@ mod now_playing;
 mod overview;
 mod panel;
 mod picker;
+mod plot;
 mod process;
 mod prompt;
 mod render;
@@ -706,6 +707,7 @@ impl App {
         model.provider = name;
         model.title = search::title(provider).into();
         model.query = query.into();
+        model.graph.fit(&self.theme, self.bars[index].canvas.scale);
         self.shell.query(&mut model);
         self.open_notch(index, Kind::Shell(Box::new(model)));
     }
@@ -1040,6 +1042,7 @@ impl App {
             {
                 model.images_pending = !complete;
                 model.images = images;
+                model.keep_graph();
             }
             _ => return,
         }
@@ -1708,6 +1711,7 @@ impl App {
     ) {
         if let Kind::Shell(model) = &mut kind {
             model.sync_media(&self.data);
+            model.graph.fit(&self.theme, self.bars[index].canvas.scale);
             if model.page == shell::Page::Clipboard {
                 model.clipboard.size = self.bars[index].clipboard_size;
                 model.clipboard.reveal(model.selected, model.filtered.len());

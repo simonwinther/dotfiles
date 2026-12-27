@@ -182,11 +182,7 @@ impl Panel {
             ((dimensions.0 - 32.0) * s).max(s),
             ((dimensions.1 - 16.0) * s).max(s),
         );
-        let background = if t.light {
-            crate::theme::Color::hex("#f8fafc")
-        } else {
-            crate::theme::Color::hex("#000000")
-        };
+        let background = crate::theme::Color::hex(t.notch());
         let radius = (8.0 + 12.0 * crate::anim::ease(self.growth.value)) * s;
         // Everything below is clipped to the body or is its shadow, so only
         // the previous and current footprints need clearing and damage.

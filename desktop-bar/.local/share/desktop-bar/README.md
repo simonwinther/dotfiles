@@ -27,8 +27,9 @@ Large catalogs and provider queries run on a worker with one pending request;
 new typing supersedes stale work. Idle matching workers sleep.
 
 Launcher prefixes are `/` for modes, `.` for files, `:` for symbols, `=` for the
-calculator, `@` for web search, `>` for commands, `$` for clipboard and `gh ` for
-repositories. Named modes also include Unicode and tasks. Ctrl+O opens item and
+calculator, `@` for web search, `>` for commands, `$` for clipboard, `gh ` for
+repositories and `plot ` for graphs, which are drawn while you type. Named modes also
+include Unicode and tasks. Ctrl+O opens item and
 provider actions, including running commands in a terminal, calculator history
 and task creation. Ctrl+Y activates a result while keeping the picker open.
 

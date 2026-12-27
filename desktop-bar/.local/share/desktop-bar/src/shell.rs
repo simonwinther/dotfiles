@@ -193,6 +193,7 @@ pub struct Model {
     pub picker: Option<Arc<crate::picker::Request>>,
     pub clear_after_action: Option<String>,
     pub notice: Option<Notice>,
+    pub graph: crate::plot::State,
 }
 impl Model {
     pub fn new(page: Page, generation: u64, theme: &Theme) -> Self {
@@ -345,12 +346,27 @@ impl Model {
             picker: None,
             clear_after_action: None,
             notice: None,
+            graph: Default::default(),
         };
         model.filter();
         model.select_current();
         model
     }
+    /// What the search service is asked for.
+    fn request(&self) -> crate::search::Request {
+        crate::search::Request::launcher(
+            self.provider.strip_prefix("search/").unwrap_or("apps"),
+            &self.query,
+        )
+    }
+    /// Whether formulas are typed, which the launcher answers with a graph.
+    pub fn plots(&self) -> bool {
+        matches!(self.page, Page::Apps | Page::Search) && self.request().providers == ["plot"]
+    }
     pub fn size(&self) -> (u32, u32) {
+        if self.plots() {
+            return crate::plot::SIZE;
+        }
         match self.page {
             Page::Apps => (480, 336),
             Page::Search => (560, 336),
@@ -496,6 +512,15 @@ impl Model {
                 message.trim().into(),
             ]);
         }
+        if self.plots() {
+            // The answer to the last key may still be on its way.
+            let query = self.request().query;
+            return Some(
+                ["search-activate", "plot", &query, "open", &query]
+                    .map(str::to_owned)
+                    .into(),
+            );
+        }
         self.filtered
             .get(self.selected)
             .map(|&i| self.entries[i].command.clone())
@@ -561,7 +586,22 @@ impl Model {
             self.query.clear();
         }
     }
+    /// Graphs stay until the next one is ready, unlike other images.
+    pub fn keep_graph(&mut self) {
+        let mut images = self.images.iter();
+        if let Some((_, graph)) = images.find(|((_, kind), _)| *kind == ImageKind::Graph) {
+            self.graph.picture = Some(graph.clone());
+        }
+    }
     pub fn visible_images(&self) -> Vec<ImageKey> {
+        if self.plots() {
+            let entry = self.entries.first();
+            return entry
+                .filter(|entry| entry.action_provider == "plot" && !entry.image.is_empty())
+                .map(|entry| (entry.image.clone(), ImageKind::Graph))
+                .into_iter()
+                .collect();
+        }
         if self.page == Page::Clipboard {
             // The focused row and its preview share one unpadded image.
             let mut images = Vec::new();
@@ -619,7 +659,9 @@ impl Model {
             .collect()
     }
     pub fn hit(&self, x: f32, y: f32, width: f32) -> Option<usize> {
-        if self.page == Page::Clipboard {
+        if self.plots() {
+            crate::plot::hit(x, y)
+        } else if self.page == Page::Clipboard {
             self.clipboard
                 .layout()
                 .hit(x, y)
@@ -758,6 +800,7 @@ impl Model {
                 t.accent().alpha(0.12),
             );
         }
+        let plots = self.plots();
         let clip = Rect::new(20.0, 8.0, w - 40.0, h - 16.0).scale(s);
         text.draw_clipped(p, "", 26.0 * s, 34.0 * s, 13.0 * s, dim, clip);
         let field = self.search_field(w);
@@ -769,6 +812,7 @@ impl Model {
                 Page::Controls if !self.search_focused => {
                     crate::modules::clock::format("%a, %d %b")
                 }
+                _ if plots => "Functions, vectors or matrices…".into(),
                 _ => format!("Search {}…", self.title.to_lowercase()),
             };
             let padding = if caret.is_some() { 4.0 } else { 0.0 };
@@ -843,6 +887,10 @@ impl Model {
         }
         if self.page == Page::Clipboard {
             crate::clipboard::draw(self, p, text, t, s, opacity);
+            return;
+        }
+        if plots {
+            crate::plot::draw(self, p, text, t, s, opacity);
             return;
         }
         if self.loading {
@@ -1275,6 +1323,7 @@ pub enum ImageKind {
     Icon,
     Wallpaper,
     Clipboard,
+    Graph,
 }
 enum Job {
     Load(u64, String),
@@ -1497,6 +1546,24 @@ impl Service {
             }
             return;
         }
+        if model.plots() {
+            let mut request = model.request();
+            request.mode.clone_from(&model.graph.look);
+            // The last graph and its note stay until the next answer.
+            match model.entries_mut().first_mut() {
+                Some(entry) if entry.action_provider == "plot" => {
+                    entry.id.clone_from(&request.query);
+                    entry.name.clone_from(&request.query);
+                }
+                _ => {
+                    model.entries = Default::default();
+                    model.filter();
+                }
+            }
+            model.error.clear();
+            model.revision = self.search.request(model.generation, request);
+            return;
+        }
         model.remote = false;
         model.error.clear();
         let catalog = (model.page == Page::Apps)
@@ -1516,10 +1583,7 @@ impl Service {
             model.entries = Default::default();
             model.filter();
         }
-        let request = crate::search::Request::launcher(
-            model.provider.strip_prefix("search/").unwrap_or("apps"),
-            &model.query,
-        );
+        let request = model.request();
         if model.page == Page::Apps && request.providers == ["desktopapplications", "websearch"] {
             model.loading = model.filtered.is_empty();
             if catalog.is_some() {

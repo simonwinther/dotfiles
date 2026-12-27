@@ -1,6 +1,6 @@
 use crate::{
     backend::Backend,
-    launch,
+    launch, plot,
     protocol::{Activation, FuzzyInfo, Item, Query, State},
     todo,
 };
@@ -23,6 +23,7 @@ pub const NAMES: &[&str] = &[
     "desktopapplications",
     "files",
     "menus",
+    "plot",
     "providerlist",
     "runner",
     "symbols",
@@ -83,6 +84,7 @@ pub fn query(
             "symbols" => symbols(&request.query, limit, cancelled),
             "unicode" => unicode(&request.query, limit, cancelled),
             "calc" => calculator(backend, &request.query, cancelled)?,
+            "plot" => plot::query(backend, request, cancelled)?,
             "websearch" => websearch(backend, &request.query),
             "todo" => todo::query(backend, &request.query, limit)?,
             "bluetooth" => native("bluetooth", cancelled)?,
@@ -723,6 +725,7 @@ pub fn activate(backend: &Backend, action: &Activation) -> Result<()> {
     match action.provider.as_str() {
         "clipboard" => clipboard_action(backend, action)?,
         "todo" => todo::activate(backend, action)?,
+        "plot" => plot::activate(backend, action)?,
         "desktopapplications" => {
             ensure!(
                 ["start", "new_instance", ""].contains(&action.action.as_str()),
