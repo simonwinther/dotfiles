@@ -402,6 +402,7 @@ dependencies = [
  "smithay-client-toolkit",
  "tempfile",
  "tiny-skia",
+ "unicode-segmentation",
  "wayland-protocols",
  "zbus",
 ]

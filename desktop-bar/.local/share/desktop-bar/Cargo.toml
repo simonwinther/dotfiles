@@ -21,6 +21,7 @@ tiny-skia = "0.12"
 png = "0.18"
 resvg = { version = "0.50", default-features = false }
 ab_glyph = "0.2"
+unicode-segmentation = "1"
 memmap2 = "0.9"
 nucleo-matcher = "=0.3.1"
 serde = { version = "1", features = ["derive"] }

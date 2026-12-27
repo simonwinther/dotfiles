@@ -3,6 +3,7 @@ mod images;
 use crate::{
     anim::Spring,
     draw,
+    editor::{Field, LineEdit},
     layout::Rect,
     modules::{Data, Update},
     text::Text,
@@ -172,7 +173,7 @@ pub struct Model {
     pub provider: String,
     pub generation: u64,
     pub entries: Arc<Vec<Entry>>,
-    pub query: String,
+    pub query: LineEdit,
     pub search_focused: bool,
     pub title: String,
     pub filtered: Vec<usize>,
@@ -324,7 +325,7 @@ impl Model {
             provider: page.provider().into(),
             generation,
             entries: Arc::new(entries),
-            query: String::new(),
+            query: LineEdit::default(),
             search_focused: !page.has_list_search(),
             title: page.name().into(),
             filtered: vec![],
@@ -353,14 +354,7 @@ impl Model {
         match self.page {
             Page::Apps => (480, 336),
             Page::Search => (560, 336),
-            Page::Picker
-                if self
-                    .picker
-                    .as_ref()
-                    .is_some_and(|request| request.options.input_only) =>
-            {
-                (480, 140)
-            }
+            Page::Picker if self.input_only() => (480, 140),
             Page::Picker => (560, 336),
             Page::Menu => (480, 336),
             Page::Keybindings | Page::Notifications => (560, 336),
@@ -480,7 +474,7 @@ impl Model {
     pub fn command(&self) -> Option<Vec<String>> {
         if let Some(request) = &self.picker {
             return if request.options.input_only {
-                Some(vec!["picker-choose".into(), self.query.clone()])
+                Some(vec!["picker-choose".into(), self.query.to_string()])
             } else {
                 self.filtered
                     .get(self.selected)
@@ -562,7 +556,7 @@ impl Model {
     pub fn finish_query_action(&mut self, success: bool) {
         if let Some(submitted) = self.clear_after_action.take()
             && success
-            && self.query == submitted
+            && *self.query == submitted
         {
             self.query.clear();
         }
@@ -664,8 +658,40 @@ impl Model {
             (index < self.filtered.len()).then_some(index)
         }
     }
+    pub fn input_only(&self) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|request| request.options.input_only)
+    }
+    pub fn editing(&self) -> bool {
+        if self.page == Page::Clipboard {
+            self.clipboard.searching
+        } else {
+            self.search_focused
+        }
+    }
+    pub fn search_field(&self, width: f32) -> Field {
+        let right = if self.input_only() {
+            width - 24.0
+        } else {
+            Self::tabs_left(width) - 20.0
+        };
+        Field {
+            clip: Rect::new(50.0, 10.0, right - 50.0, 36.0),
+            baseline: 34.0,
+            size: if self.page == Page::Clipboard {
+                15.0
+            } else {
+                13.0
+            },
+            secret: false,
+        }
+    }
+    fn tabs_left(width: f32) -> f32 {
+        width - 16.0 - Page::ALL.len() as f32 * 28.0
+    }
     pub fn tab(x: f32, y: f32, width: f32) -> Option<Page> {
-        let left = width - 16.0 - Page::ALL.len() as f32 * 28.0;
+        let left = Self::tabs_left(width);
         if !(14.0..44.0).contains(&y) || !(left..width - 16.0).contains(&x) {
             return None;
         }
@@ -734,35 +760,34 @@ impl Model {
         }
         let clip = Rect::new(20.0, 8.0, w - 40.0, h - 16.0).scale(s);
         text.draw_clipped(p, "", 26.0 * s, 34.0 * s, 13.0 * s, dim, clip);
-        let search = if self.query.is_empty() && self.page == Page::Reminder {
-            "Minutes and message…".into()
-        } else if self.query.is_empty() && self.page == Page::Picker {
-            format!("{}…", self.title)
-        } else if self.query.is_empty() && self.page == Page::Controls && !self.search_focused {
-            crate::modules::clock::format("%a, %d %b")
-        } else if self.query.is_empty() {
-            format!("Search {}…", self.title.to_lowercase())
-        } else {
-            self.query.clone()
-        };
-        let search_color = if self.query.is_empty() { dim } else { fg };
-        if self.page == Page::Clipboard {
-            let size = 15.0 * s;
-            let clip = Rect::new(50.0, 10.0, w - 254.0, 36.0).scale(s);
-            let x = clip.x - (text.width(&search, size) - clip.w).max(0.0);
-            text.draw_clipped(p, &search, x, 34.0 * s, size, search_color, clip);
-        } else {
-            text.draw_clipped(p, &search, 50.0 * s, 34.0 * s, 13.0 * s, search_color, clip);
+        let field = self.search_field(w);
+        let caret = self.editing().then(|| t.blue().alpha(opacity));
+        if self.query.is_empty() {
+            let placeholder = match self.page {
+                Page::Reminder => "Minutes and message…".into(),
+                Page::Picker => format!("{}…", self.title),
+                Page::Controls if !self.search_focused => {
+                    crate::modules::clock::format("%a, %d %b")
+                }
+                _ => format!("Search {}…", self.title.to_lowercase()),
+            };
+            let padding = if caret.is_some() { 4.0 } else { 0.0 };
+            text.draw_clipped(
+                p,
+                &placeholder,
+                (field.clip.x + padding) * s,
+                field.baseline * s,
+                field.size * s,
+                dim,
+                field.clip.scale(s),
+            );
         }
+        field.draw(&self.query, p, text, s, fg, caret);
         let mut line =
             |p: &mut tiny_skia::Pixmap, value: &str, x: f32, y: f32, size: f32, color: Color| {
                 text.draw_clipped(p, value, x * s, y * s, size * s, color, clip)
             };
-        if self
-            .picker
-            .as_ref()
-            .is_some_and(|request| request.options.input_only)
-        {
+        if self.input_only() {
             return;
         }
         if self.page == Page::Audio {
@@ -790,7 +815,7 @@ impl Model {
             }
         }
         for (i, page) in Page::ALL.iter().enumerate() {
-            let x = w - 16.0 - Page::ALL.len() as f32 * 28.0 + i as f32 * 28.0;
+            let x = Self::tabs_left(w) + i as f32 * 28.0;
             if *page == self.page {
                 draw::rounded(
                     p,
@@ -1712,14 +1737,14 @@ mod tests {
     fn action_acknowledgements_preserve_new_input_and_failed_submissions() {
         let mut model = Model::new(Page::Search, 1, &Theme::default());
         model.query = "submitted".into();
-        model.clear_after_action = Some(model.query.clone());
+        model.clear_after_action = Some(model.query.to_string());
         model.query = "new input".into();
         model.finish_query_action(true);
-        assert_eq!(model.query, "new input");
-        model.clear_after_action = Some(model.query.clone());
+        assert_eq!(&*model.query, "new input");
+        model.clear_after_action = Some(model.query.to_string());
         model.finish_query_action(false);
-        assert_eq!(model.query, "new input");
-        model.clear_after_action = Some(model.query.clone());
+        assert_eq!(&*model.query, "new input");
+        model.clear_after_action = Some(model.query.to_string());
         model.finish_query_action(true);
         assert!(model.query.is_empty());
     }

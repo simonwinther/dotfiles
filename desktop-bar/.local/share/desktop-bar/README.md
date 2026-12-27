@@ -32,6 +32,11 @@ repositories. Named modes also include Unicode and tasks. Ctrl+O opens item and
 provider actions, including running commands in a terminal, calculator history
 and task creation. Ctrl+Y activates a result while keeping the picker open.
 
+Click in the search text to place the blue caret. Left/Right move it through
+the text, and Home/End jump to either end. Backspace removes the character
+before the caret and Delete removes the one after it. Long lines scroll to
+keep the caret visible.
+
 Ctrl+J/K moves down/up, Ctrl+D/U moves half a page, and Enter opens the selected
 result. Dashboard and clipboard navigation also support plain hjkl. In the
 clipboard list Ctrl+H/J/K/L also navigates, and `/` or `i` enters search. The
@@ -58,7 +63,7 @@ mute. Microphone clicks toggle its mute state. Scrolling changes output volume b
 10% or microphone volume by 5%. Clean clock clicks toggle the date format; Motion
 clock opens a month calendar with previous/next navigation. Controls also exposes
 audio, calendar, battery and system panels. Ctrl+Space and Super+Space open the
-selected style’s launcher. Tab cycles panels, arrows select results and Enter applies the selection. Escape
+selected style’s launcher. Tab cycles panels, Up/Down select results and Enter applies the selection. Escape
 returns to the parent, and outside clicks dismiss the complete stack. Tray items support activation, secondary activation,
 scrolling, context menus, submenus, separators, disabled entries, and toggles.
 Tray icons load from SNI pixmaps or PNG/SVG icon theme files. Symbolic icons

@@ -1,5 +1,11 @@
 //! Authentication requests remain in memory and share the notch's focus owner.
-use crate::{draw, layout::Rect, text::Text, theme::Theme};
+use crate::{
+    draw,
+    editor::{Field, LineEdit},
+    layout::Rect,
+    text::Text,
+    theme::Theme,
+};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 #[derive(Clone)]
@@ -19,7 +25,7 @@ impl std::fmt::Debug for Request {
 #[derive(Clone)]
 pub struct Model {
     pub request: Request,
-    pub value: String,
+    pub value: LineEdit,
     pub previous: Box<crate::panel::Kind>,
 }
 impl std::fmt::Debug for Model {
@@ -30,6 +36,15 @@ impl std::fmt::Debug for Model {
     }
 }
 impl Model {
+    pub fn field(&self) -> Field {
+        Field {
+            clip: Rect::new(42.0, 52.0, 396.0, 38.0),
+            baseline: 77.0,
+            size: 13.0,
+            secret: self.request.secret,
+        }
+    }
+
     pub fn draw(&self, p: &mut tiny_skia::Pixmap, text: &mut Text, theme: &Theme, s: f32) {
         let clip = Rect::new(28.0, 14.0, 424.0, 136.0).scale(s);
         text.draw_clipped(
@@ -47,20 +62,8 @@ impl Model {
             9.0 * s,
             theme.text().alpha(0.09),
         );
-        let value = if self.request.secret {
-            "•".repeat(self.value.chars().count())
-        } else {
-            self.value.clone()
-        };
-        text.draw_clipped(
-            p,
-            &value,
-            42.0 * s,
-            77.0 * s,
-            13.0 * s,
-            theme.text(),
-            Rect::new(42.0, 52.0, 396.0, 38.0).scale(s),
-        );
+        self.field()
+            .draw(&self.value, p, text, s, theme.text(), Some(theme.blue()));
         text.draw(
             p,
             "Enter  confirm · Esc  cancel",

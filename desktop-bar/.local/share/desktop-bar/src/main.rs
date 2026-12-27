@@ -8,6 +8,7 @@ mod bus;
 mod clipboard;
 mod desktop;
 mod draw;
+mod editor;
 mod fuzzy;
 mod help;
 mod input;
@@ -673,6 +674,7 @@ impl App {
                 && let Kind::Shell(model) = &mut f.panel.kind
             {
                 model.query = query.into();
+                model.search_focused = true;
                 model.filter();
                 if page == shell::Page::Clipboard {
                     model.clipboard.searching = true;
@@ -714,7 +716,7 @@ impl App {
         let mut model =
             shell::Model::new(shell::Page::Picker, self.shell.provider(""), &self.theme);
         model.title = request.options.title.clone();
-        model.query = request.options.query.clone();
+        model.query = request.options.query.as_str().into();
         model.search_focused = request.options.input_only || !model.query.is_empty();
         let entries = std::sync::Arc::get_mut(&mut request)
             .map(|request| std::mem::take(&mut request.options.entries))
@@ -1101,7 +1103,7 @@ impl App {
                     if matches!(command[3].as_str(), "create" | "search") {
                         model.query.clear();
                     } else if matches!(command[3].as_str(), "save" | "save_next") {
-                        model.clear_after_action = Some(model.query.clone());
+                        model.clear_after_action = Some(model.query.to_string());
                     }
                 }
                 model.refreshing = true;
@@ -1195,29 +1197,28 @@ impl App {
         }
     }
     fn key(&mut self, event: KeyEvent) {
+        let input = if self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo {
+            None
+        } else {
+            event.utf8.as_deref()
+        };
         if let Some(f) = &mut self.floating
             && let Kind::Prompt(model) = &mut f.panel.kind
         {
             match event.keysym {
                 Keysym::Return | Keysym::KP_Enter | Keysym::Escape => {
-                    let _ = model.request.response.try_send(
-                        (event.keysym != Keysym::Escape).then(|| std::mem::take(&mut model.value)),
-                    );
+                    let _ = model
+                        .request
+                        .response
+                        .try_send((event.keysym != Keysym::Escape).then(|| model.value.take()));
                     f.panel.kind = *model.previous.clone();
                 }
-                Keysym::BackSpace => {
-                    model.value.pop();
-                }
                 Keysym::u if self.modifiers.ctrl => model.value.clear(),
-                _ if !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo => {
-                    if let Some(value) = event.utf8
-                        && model.value.len() + value.len() <= 1024
-                        && !value.chars().any(char::is_control)
-                    {
-                        model.value.push_str(&value);
+                key => {
+                    if !model.value.move_caret(key) {
+                        model.value.edit(key, input, 1024);
                     }
                 }
-                _ => {}
             }
             f.canvas.request(f.window.wl_surface(), &self.qh);
             return;
@@ -1273,6 +1274,16 @@ impl App {
                 f.canvas.request(f.window.wl_surface(), &self.qh);
                 return;
             }
+        }
+        if let Some(f) = &mut self.floating
+            && !f.panel.closing
+            && let Kind::Shell(model) = &mut f.panel.kind
+            && model.editing()
+            && !model.query.is_empty()
+            && model.query.move_caret(event.keysym)
+        {
+            f.canvas.request(f.window.wl_surface(), &self.qh);
+            return;
         }
         if !self.modifiers.alt && !self.modifiers.logo {
             let input = if let Some(f) = &mut self.floating
@@ -1409,6 +1420,7 @@ impl App {
         }
         if model.page == shell::Page::Notifications
             && keysym == Keysym::Delete
+            && !model.editing()
             && let Some(&i) = model.filtered.get(model.selected)
             && model.entries[i].keywords == "active"
             && let Some(id) = model.entries[i].id.strip_prefix("notification/")
@@ -1434,7 +1446,6 @@ impl App {
             }
             return;
         }
-        let previous_query = model.query.clone();
         match keysym {
             Keysym::Return | Keysym::KP_Enter => {
                 self.activate();
@@ -1470,39 +1481,29 @@ impl App {
             Keysym::Left => model.navigate(-1),
             Keysym::Home => model.navigate(-(model.filtered.len() as i32)),
             Keysym::End => model.navigate(model.filtered.len() as i32),
-            Keysym::BackSpace => {
-                model.query.pop();
-            }
-            _ if self.modifiers.ctrl && event.keysym == Keysym::u => {
-                model.query.clear();
-            }
-            _ if !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo => {
-                if let Some(value) = event.utf8
-                    && model.query.len() < 256
-                    && !value.chars().any(char::is_control)
-                {
-                    model.query.push_str(&value);
+            _ => {
+                if !model.query.edit(keysym, input, 256) {
+                    return;
+                }
+                if !matches!(keysym, Keysym::BackSpace | Keysym::Delete) {
                     model.search_focused = true;
                 }
+                if model.page == shell::Page::Apps
+                    && let Some(query) = model.query.strip_prefix('$').map(str::to_owned)
+                {
+                    model.query.clear();
+                    model.filter();
+                    self.remember_parent();
+                    self.show_provider("clipboard", query.trim_start());
+                    return;
+                }
+                if !model.large_clipboard_query()
+                    && !matches!(model.page, shell::Page::Apps | shell::Page::Search)
+                {
+                    model.filter();
+                }
+                self.shell.query(model);
             }
-            _ => return,
-        }
-        if model.query != previous_query {
-            if model.page == shell::Page::Apps
-                && let Some(query) = model.query.strip_prefix('$').map(str::to_owned)
-            {
-                model.query.clear();
-                model.filter();
-                self.remember_parent();
-                self.show_provider("clipboard", query.trim_start());
-                return;
-            }
-            if !model.large_clipboard_query()
-                && !matches!(model.page, shell::Page::Apps | shell::Page::Search)
-            {
-                model.filter();
-            }
-            self.shell.query(model);
         }
         self.shell.images(model);
         f.canvas.request(f.window.wl_surface(), &self.qh);
@@ -2210,7 +2211,7 @@ impl App {
                         std::mem::replace(&mut f.panel.kind, Kind::Tooltip(String::new()));
                     f.panel.kind = Kind::Prompt(prompt::Model {
                         request,
-                        value: String::new(),
+                        value: editor::LineEdit::default(),
                         previous: Box::new(previous),
                     });
                     morph.auto_hide = false;
@@ -3183,6 +3184,20 @@ impl App {
     }
     fn popup_click(&mut self, x: f32, y: f32) {
         let (x, y) = self.content_position(x, y);
+        if let Some(f) = &mut self.floating
+            && let Kind::Prompt(model) = &mut f.panel.kind
+        {
+            if (52.0..90.0).contains(&y) {
+                model.field().place(
+                    &mut model.value,
+                    &mut self.text,
+                    x,
+                    self.theme.scale * f.canvas.scale,
+                );
+                f.canvas.request(f.window.wl_surface(), &self.qh);
+            }
+            return;
+        }
         let action = self.floating.as_ref().and_then(|f| {
             if let Kind::Overview(model) = &f.panel.kind {
                 model.hit(x, y, &self.data)
@@ -3275,19 +3290,33 @@ impl App {
                     }
                 }
             }
-            if let Some(page) = shell::Model::tab(x, y, model.size().0 as f32) {
+            let width = model.size().0 as f32;
+            if !model.input_only()
+                && let Some(page) = shell::Model::tab(x, y, width)
+            {
                 self.show_page(page, false);
                 return;
             }
-            if model.page.has_list_search() {
-                model.search_focused = y < 48.0;
-                if model.search_focused {
-                    f.canvas.request(f.window.wl_surface(), &self.qh);
-                    return;
+            if y < 48.0 {
+                model.search_focused = true;
+                if model.page == shell::Page::Clipboard {
+                    model.clipboard.searching = true;
                 }
+                model.search_field(width).place(
+                    &mut model.query,
+                    &mut self.text,
+                    x,
+                    self.theme.scale * f.canvas.scale,
+                );
+                f.canvas.request(f.window.wl_surface(), &self.qh);
+                return;
+            }
+            if model.page.has_list_search() && !model.input_only() {
+                model.search_focused = false;
+                f.canvas.request(f.window.wl_surface(), &self.qh);
             }
             if model.page == shell::Page::Clipboard {
-                model.clipboard.searching = y < 48.0;
+                model.clipboard.searching = false;
                 let layout = model.clipboard.layout();
                 if let Some(category) = clipboard::Layout::category_at(x, y) {
                     model.clipboard.category = category;
