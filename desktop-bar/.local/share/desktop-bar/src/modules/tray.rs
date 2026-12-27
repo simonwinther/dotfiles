@@ -225,14 +225,14 @@ fn run(
         &[
             // Titles appear only in hover text, which reads them on demand, and
             // tooltips are never shown. Timers rewrite both every second, so
-            // the bus drops those signals before they wake this process.
+            // the bus drops those signals before they wake this process. Menus
+            // change as often and are followed only while one is open.
             "type='signal',interface='org.kde.StatusNotifierItem',member='NewIcon'",
             "type='signal',interface='org.kde.StatusNotifierItem',member='NewAttentionIcon'",
             "type='signal',interface='org.kde.StatusNotifierItem',member='NewIconThemePath'",
             "type='signal',interface='org.kde.StatusNotifierItem',member='NewMenu'",
             "type='signal',interface='org.kde.StatusNotifierItem',member='NewStatus'",
             "type='signal',interface='org.kde.StatusNotifierWatcher'",
-            "type='signal',interface='com.canonical.dbusmenu'",
             "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.kde.StatusNotifierItem'",
             // Lost names remove items. A new owner matters only for the
             // watcher, so other bus clients connecting never wake the tray.
@@ -240,6 +240,7 @@ fn run(
             "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'",
         ],
     )?;
+    let menu_changes = signals.temporary.clone();
     let events = tx.clone();
     std::thread::Builder::new()
         .name("bar-tray-signals".into())
@@ -400,8 +401,20 @@ fn run(
                         }
                     }
                     Action::Menu(address, parent) => {
-                        open_menu = Some((address.clone(), parent));
+                        let opened = open_menu
+                            .replace((address.clone(), parent))
+                            .is_none_or(|(previous, _)| previous != address);
                         if let Some(item) = items.iter().find(|i| i.address == address) {
+                            // Before reading, so that no change falls in between.
+                            if opened && let Some(path) = &item.menu {
+                                let _ = menu_changes.set(
+                                    &connection,
+                                    &format!(
+                                        "type='signal',sender='{}',path='{path}',interface='{MENU}'",
+                                        item.owner
+                                    ),
+                                );
+                            }
                             let entries = read_menu(&connection, item, parent, true);
                             let mut replies = menus.lock().unwrap();
                             if replies.len() >= 8 {
@@ -415,7 +428,11 @@ fn run(
                             send(items.clone());
                         }
                     }
-                    Action::CloseMenu => open_menu = None,
+                    Action::CloseMenu => {
+                        if open_menu.take().is_some() {
+                            menu_changes.clear();
+                        }
+                    }
                     Action::Refresh(address) => {
                         if let Some(old) = items.iter_mut().find(|i| i.address == address) {
                             let previous = icon_keys.get(&address).map(|key| (&*old, *key));

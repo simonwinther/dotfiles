@@ -107,6 +107,7 @@ fn sample_metrics(
     let mut demand = Demand::default();
     let mut cpu = CpuSampler::default();
     let mut previous_signals = Default::default();
+    let mut previous_battery = None;
     let now = Instant::now();
     // System samples pause while no view draws them.
     let mut deadlines = [None, None, None, Some(now), Some(now)];
@@ -139,7 +140,13 @@ fn sample_metrics(
                         .and_then(|s| mem::parse(&s)),
                 )),
                 DISK => Some(Update::Disk(disk::read())),
-                BATTERY => Some(Update::Battery(battery::read())),
+                BATTERY => {
+                    let battery = battery::read();
+                    (battery != previous_battery).then(|| {
+                        previous_battery = battery.clone();
+                        Update::Battery(battery)
+                    })
+                }
                 _ => unreachable!("metrics task {task}"),
             };
             if let Some(update) = update
