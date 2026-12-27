@@ -38,6 +38,9 @@
 	verbose = true           # Include diff comment in commit message template
 [column]
 	ui = auto 			     # Output in columns when possible
+[hook "secrets"]
+	event = pre-push         # Runs in addition to a repository's own hooks
+	command = ~/.config/git/hooks/check-secrets
 [branch]
 	sort = -committerdate    # Sort branches by most recent commit first
 [tag]
