@@ -15,6 +15,16 @@ pub(super) fn run(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    // The bar blocks its own stop signals. wl-copy outlives this call and has to
+    // receive them, or stopping the bar waits for it until the timeout.
+    unsafe {
+        command.pre_exec(|| {
+            let mut none = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            Ok(())
+        });
+    }
     let mut child = command
         .process_group(0)
         .stdin(if input.is_some() {
@@ -157,6 +167,21 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         command
+    }
+
+    #[test]
+    fn helpers_can_be_stopped_when_the_caller_blocks_signals() {
+        let block = |how| unsafe {
+            let mut signals = std::mem::zeroed();
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, libc::SIGTERM);
+            libc::pthread_sigmask(how, &signals, std::ptr::null_mut());
+        };
+        block(libc::SIG_BLOCK);
+        let mut command = shell("kill -TERM $$; echo survived");
+        let result = run(&mut command, None, Duration::from_secs(3));
+        block(libc::SIG_UNBLOCK);
+        assert!(result.unwrap_err().to_string().contains("signal: 15"));
     }
 
     #[test]
