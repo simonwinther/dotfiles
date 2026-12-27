@@ -75,9 +75,10 @@ shell-integration-features = no-cursor
 # Clipboard
 # ------------------------------------------------------------
 
-# Ctrl+V pastes and Ctrl+C copies a selection (without one it still sends
-# SIGINT). Neovim never sees Ctrl+V, so use its built-in Ctrl+Q for V-BLOCK.
-keybind = ctrl+v=paste_from_clipboard
+# Paste text in Ghostty and pass Ctrl+V through for image-only clipboards.
+# Use Ctrl+Q for Neovim's visual block mode when the clipboard has text.
+keybind = performable:ctrl+v=paste_from_clipboard
+# Without a selection, Ctrl+C still sends SIGINT.
 keybind = performable:ctrl+c=copy_to_clipboard
 
 # Remove the default Ctrl+Shift+C/V bindings
