@@ -305,11 +305,7 @@ fn selected_output(monitor: &serde_json::Value, output: &serde_json::Value) -> b
 /// Resolve only active-space metadata. Absence or an unknown schema fails
 /// closed rather than silently falling back to the compositor's global IDs.
 /// Snapshots for each monitor from one compositor query.
-pub fn snapshots(
-    monitors: &[String],
-    workspace_count: i32,
-    urgent: &HashSet<i64>,
-) -> Vec<Option<Snapshot>> {
+pub fn snapshots(monitors: &[String], urgent: &HashSet<i64>) -> Vec<Option<Snapshot>> {
     let state =
         spaces_request("spaces").filter(|state| state["schema"] == 1 && state["type"] == "spaces");
     match state.as_ref().and_then(|state| state["enabled"].as_bool()) {
@@ -317,7 +313,7 @@ pub fn snapshots(
             let state = state.as_ref().unwrap();
             monitors
                 .iter()
-                .map(|monitor| parse_spaces_snapshot(state, monitor, workspace_count, urgent))
+                .map(|monitor| parse_spaces_snapshot(state, monitor, urgent))
                 .collect()
         }
         Some(false) => {
@@ -325,12 +321,12 @@ pub fn snapshots(
             monitors
                 .iter()
                 .map(|monitor| {
-                    let mut snapshot = parse_snapshot(raw.as_deref()?, monitor, workspace_count)?;
+                    let mut snapshot = parse_snapshot(raw.as_deref()?, monitor)?;
                     snapshot.urgent = urgent
                         .iter()
                         .copied()
                         .map(|n| n as i32)
-                        .filter(|n| (1..=workspace_count).contains(n))
+                        .filter(|&n| n >= 1)
                         .collect();
                     Some(snapshot)
                 })
@@ -371,7 +367,6 @@ fn urgent_native(addresses: &mut HashSet<String>) -> HashSet<i64> {
 fn parse_spaces_snapshot(
     state: &serde_json::Value,
     monitor: &str,
-    workspace_count: i32,
     native_urgent: &HashSet<i64>,
 ) -> Option<Snapshot> {
     if state["schema"] != 1 || state["type"] != "spaces" || state["enabled"] != true {
@@ -408,7 +403,7 @@ fn parse_spaces_snapshot(
         else {
             continue;
         };
-        if !(1..=workspace_count).contains(&number) {
+        if number < 1 {
             continue;
         }
         occupied.insert(number);
@@ -438,7 +433,7 @@ fn parse_spaces_snapshot(
     })
 }
 
-fn parse_snapshot(raw: &str, monitor: &str, workspace_count: i32) -> Option<Snapshot> {
+fn parse_snapshot(raw: &str, monitor: &str) -> Option<Snapshot> {
     // The replies arrive as back-to-back JSON documents.
     let mut documents = serde_json::Deserializer::from_str(raw).into_iter::<serde_json::Value>();
     let monitors = documents.next()?.ok()?;
@@ -465,7 +460,7 @@ fn parse_snapshot(raw: &str, monitor: &str, workspace_count: i32) -> Option<Snap
         .filter(|entry| entry["windows"].as_u64().is_some_and(|windows| windows > 0))
         .filter_map(|entry| entry["id"].as_i64())
         .map(|id| id as i32)
-        .filter(|id| (1..=workspace_count).contains(id))
+        .filter(|&id| id >= 1)
         .collect();
 
     let remote = workspaces
@@ -596,7 +591,7 @@ pub fn start(
                 let states = if unavailable {
                     names.iter().map(|_| None).collect()
                 } else {
-                    snapshots(&names, 10, &native_urgent)
+                    snapshots(&names, &native_urgent)
                 };
                 for (name, state) in names.iter().zip(states) {
                     if sent.get(name) == Some(&state) {
@@ -683,22 +678,22 @@ mod tests {
             {"id": -98, "monitor": "DP-2", "windows": 1}
         ]);
         let raw = format!("{monitors}\n{workspaces}");
-        let occupied: HashSet<i32> = [1, 3, 7, 10].into_iter().collect();
+        let occupied: HashSet<i32> = [1, 3, 7, 10, 11].into_iter().collect();
 
         for (monitor, active) in [("DVI-D-1", 1), ("HDMI-A-1", 2), ("DP-2", 3)] {
-            let snapshot = parse_snapshot(&raw, monitor, 10).unwrap();
+            let snapshot = parse_snapshot(&raw, monitor).unwrap();
             assert_eq!(snapshot.active, active);
             assert_eq!(snapshot.occupied, occupied);
             assert!(!snapshot.remote.contains_key(&active));
         }
-        let snapshot = parse_snapshot(&raw, "DP-2", 10).unwrap();
+        let snapshot = parse_snapshot(&raw, "DP-2").unwrap();
         assert_eq!(
             snapshot.remote.keys().copied().collect::<HashSet<_>>(),
             [1, 7].into_iter().collect()
         );
         assert_ne!(snapshot.remote[&1], snapshot.remote[&7]);
         assert!(!snapshot.remote.contains_key(&2));
-        let hdmi = parse_snapshot(&raw, "HDMI-A-1", 10).unwrap();
+        let hdmi = parse_snapshot(&raw, "HDMI-A-1").unwrap();
         assert_eq!(snapshot.remote[&1], hdmi.remote[&1]);
 
         // Switching a different screen updates its label without moving the
@@ -706,9 +701,9 @@ mod tests {
         monitors[1]["activeWorkspace"]["id"] = json!(4);
         workspaces[1]["id"] = json!(4);
         let raw = format!("{monitors}\n{workspaces}");
-        let snapshot = parse_snapshot(&raw, "DP-2", 10).unwrap();
+        let snapshot = parse_snapshot(&raw, "DP-2").unwrap();
         assert_eq!(snapshot.active, 3);
-        assert_eq!(snapshot.occupied, [1, 3, 7, 10].into_iter().collect());
+        assert_eq!(snapshot.occupied, [1, 3, 7, 10, 11].into_iter().collect());
         assert!(!snapshot.remote.contains_key(&2));
         assert!(!snapshot.remote.contains_key(&4));
 
@@ -716,7 +711,7 @@ mod tests {
         // identical, so this must still update the label's color.
         workspaces[3]["monitor"] = json!("DP-2");
         let raw = format!("{monitors}\n{workspaces}");
-        let moved = parse_snapshot(&raw, "DP-2", 10).unwrap();
+        let moved = parse_snapshot(&raw, "DP-2").unwrap();
         assert_eq!(moved.active, snapshot.active);
         assert_eq!(moved.occupied, snapshot.occupied);
         assert!(!moved.remote.contains_key(&7));
@@ -735,13 +730,13 @@ mod tests {
                 {"number":99,"native_id":10099,"monitor":"DP-2","occupied":true,"special":false}
             ]
         });
-        let snapshot = parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::new()).unwrap();
+        let snapshot = parse_spaces_snapshot(&state, "eDP-1", &HashSet::new()).unwrap();
         assert_eq!(snapshot.active, 1);
         assert_eq!(snapshot.space.as_deref(), Some("hobby-uuid"));
-        assert_eq!(snapshot.occupied, [1, 3].into_iter().collect());
-        assert_eq!(snapshot.remote, [(3, 0)].into_iter().collect());
+        assert_eq!(snapshot.occupied, [1, 3, 99].into_iter().collect());
+        assert_eq!(snapshot.remote, [(3, 0), (99, 0)].into_iter().collect());
         assert!(!snapshot.occupied.contains(&10001));
-        let remote = parse_spaces_snapshot(&state, "DP-2", 10, &HashSet::new()).unwrap();
+        let remote = parse_spaces_snapshot(&state, "DP-2", &HashSet::new()).unwrap();
         assert_eq!(remote.active, 3);
         assert_eq!(remote.remote, [(1, 1)].into_iter().collect());
     }
@@ -753,10 +748,10 @@ mod tests {
             "monitors":[{"name":"eDP-1","number":1}],
             "workspaces":[{"number":3,"native_id":12345,"monitor":"eDP-1","occupied":true,"special":false}]
         });
-        let hobby = parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::new()).unwrap();
+        let hobby = parse_spaces_snapshot(&state, "eDP-1", &HashSet::new()).unwrap();
         state["active"] = json!("work");
         state["workspaces"] = json!([]);
-        let work = parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::new()).unwrap();
+        let work = parse_spaces_snapshot(&state, "eDP-1", &HashSet::new()).unwrap();
         assert_eq!(hobby.active, work.active);
         assert_ne!(hobby.space, work.space);
         assert_eq!(hobby.occupied, [3].into_iter().collect());
@@ -781,7 +776,7 @@ mod tests {
                 {"number":0,"native_id":-98,"monitor":"eDP-1","occupied":true,"special":true}
             ]
         });
-        let snapshot = parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::new()).unwrap();
+        let snapshot = parse_spaces_snapshot(&state, "eDP-1", &HashSet::new()).unwrap();
         assert_eq!(snapshot.active, 1);
         assert_eq!(snapshot.space.as_deref(), Some("thesis"));
         assert_eq!(snapshot.occupied, HashSet::from([1, 2, 3]));
@@ -789,8 +784,7 @@ mod tests {
         // Native IDs from other spaces and special workspaces do not leak
         // into the displayed space's local workspace numbers.
         let snapshot =
-            parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::from([-1339, -98, -2000]))
-                .unwrap();
+            parse_spaces_snapshot(&state, "eDP-1", &HashSet::from([-1339, -98, -2000])).unwrap();
         assert_eq!(snapshot.urgent, HashSet::from([2]));
     }
 
@@ -799,23 +793,23 @@ mod tests {
         let mut state = json!({"schema":1,"type":"spaces","enabled":true,"active":"hobby",
             "monitors":[{"name":"eDP-1","number":0}],"workspaces":[]});
         assert_eq!(
-            parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::new())
+            parse_spaces_snapshot(&state, "eDP-1", &HashSet::new())
                 .unwrap()
                 .active,
             0
         );
-        assert!(parse_spaces_snapshot(&state, "missing", 10, &HashSet::new()).is_none());
+        assert!(parse_spaces_snapshot(&state, "missing", &HashSet::new()).is_none());
         state["monitors"][0]["number"] = json!(i64::MAX);
         assert_eq!(
-            parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::new())
+            parse_spaces_snapshot(&state, "eDP-1", &HashSet::new())
                 .unwrap()
                 .active,
             0
         );
         state["schema"] = json!(2);
-        assert!(parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::new()).is_none());
+        assert!(parse_spaces_snapshot(&state, "eDP-1", &HashSet::new()).is_none());
         state["schema"] = json!(1);
         state["active"] = json!("");
-        assert!(parse_spaces_snapshot(&state, "eDP-1", 10, &HashSet::new()).is_none());
+        assert!(parse_spaces_snapshot(&state, "eDP-1", &HashSet::new()).is_none());
     }
 }

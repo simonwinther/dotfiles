@@ -1,4 +1,7 @@
-use desktop_ring::bluetooth::{self, BluetoothAction};
+use desktop_ring::{
+    bluetooth::{self, BluetoothAction},
+    core::DeviceKind,
+};
 use std::{
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
@@ -61,6 +64,14 @@ impl Device {
         self.connected = false;
     }
 }
+struct Battery;
+#[zbus::interface(name = "org.bluez.Battery1")]
+impl Battery {
+    #[zbus(property)]
+    fn percentage(&self) -> u8 {
+        82
+    }
+}
 #[tokio::test]
 async fn paired_devices_power_connect_disconnect_and_stale_actions_use_bluez_dbus() {
     let config = std::env::temp_dir().join(format!("ring-bus-{}.conf", std::process::id()));
@@ -89,6 +100,8 @@ async fn paired_devices_power_connect_disconnect_and_stale_actions_use_bluez_dbu
         .unwrap()
         .serve_at(device, Device { connected: false })
         .unwrap()
+        .serve_at(device, Battery)
+        .unwrap()
         .build()
         .await
         .unwrap();
@@ -102,6 +115,8 @@ async fn paired_devices_power_connect_disconnect_and_stale_actions_use_bluez_dbu
     assert_eq!(state.devices.len(), 1);
     assert!(state.devices[0].audio);
     assert!(!state.devices[0].connected);
+    assert_eq!(state.devices[0].kind, DeviceKind::Headset);
+    assert_eq!(state.devices[0].battery, Some(82));
     bluetooth::act(
         &client,
         &BluetoothAction::Power {
@@ -135,6 +150,30 @@ async fn paired_devices_power_connect_disconnect_and_stale_actions_use_bluez_dbu
     .await
     .unwrap();
     assert!(!bluetooth::discover(&client).await.unwrap().devices[0].connected);
+    bluetooth::act(
+        &client,
+        &BluetoothAction::Power {
+            path: adapter.into(),
+            on: false,
+        },
+        &state,
+    )
+    .await
+    .unwrap();
+    let state = bluetooth::discover(&client).await.unwrap();
+    assert!(!state.adapters[0].powered);
+    bluetooth::act(
+        &client,
+        &BluetoothAction::Connect {
+            path: device.into(),
+        },
+        &state,
+    )
+    .await
+    .unwrap();
+    let state = bluetooth::discover(&client).await.unwrap();
+    assert!(state.adapters[0].powered, "connecting turns Bluetooth on");
+    assert!(state.devices[0].connected);
     assert!(
         bluetooth::act(
             &client,

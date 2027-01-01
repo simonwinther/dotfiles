@@ -88,19 +88,22 @@ pub async fn apply(rules: &[Rule], ms: &[Monitor]) -> Result<usize> {
         return Ok(0);
     }
     let dir = socket_dir()?;
-    for rule in &changes {
-        let reply = request_at(&dir, &format!("/eval {}", lua_rule(rule)?)).await?;
-        if reply.trim() != "ok" {
-            // Restore the pre-apply modes on any explicit compositor rejection. Never issue a disable.
-            for old in ms.iter().filter(|m| !m.disabled) {
-                let _ = request_at(
-                    &dir,
-                    &format!("/eval {}", lua_rule(&super::current_rule(old))?),
-                )
-                .await;
-            }
-            anyhow::bail!("Hyprland rejected {}: {}", rule.output, reply.trim());
+    // Submit positions together so swapping screens never leaves an intermediate overlap.
+    let commands = changes
+        .iter()
+        .map(|r| lua_rule(r))
+        .collect::<Result<Vec<_>>>()?
+        .join("; ");
+    let reply = request_at(&dir, &format!("/eval {commands}")).await?;
+    if reply.trim() != "ok" {
+        for old in ms.iter().filter(|m| !m.disabled) {
+            let _ = request_at(
+                &dir,
+                &format!("/eval {}", lua_rule(&super::current_rule(old))?),
+            )
+            .await;
         }
+        anyhow::bail!("Hyprland rejected display settings: {}", reply.trim());
     }
     eprintln!("displays: applied {} changed outputs", changes.len());
     Ok(changes.len())
@@ -163,8 +166,12 @@ mod tests {
         for name in ["crashed", "new", "other"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
-        let stale = UnixListener::bind(root.join("crashed/.socket.sock")).unwrap();
-        drop(stale);
+        let stale = root.join("crashed/.socket.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        // A program that another test is starting holds a copy of the socket until it runs.
+        while std::os::unix::net::UnixStream::connect(&stale).is_ok() {
+            std::thread::yield_now();
+        }
         let active = UnixListener::bind(root.join("new/.socket.sock")).unwrap();
         assert_eq!(
             resolve_socket_dir(&root, Some("crashed")).unwrap(),

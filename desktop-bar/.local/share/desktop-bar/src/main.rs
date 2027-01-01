@@ -6,8 +6,10 @@ mod assets;
 mod audio_commands;
 mod bus;
 mod clipboard;
+mod convert;
 mod desktop;
 mod draw;
+mod editor;
 mod fuzzy;
 mod help;
 mod input;
@@ -19,6 +21,7 @@ mod now_playing;
 mod overview;
 mod panel;
 mod picker;
+mod plot;
 mod process;
 mod prompt;
 mod render;
@@ -199,7 +202,7 @@ struct App {
     shell: shell::Service,
     modifiers: Modifiers,
     focused_output: Option<String>,
-    scroll: f64,
+    scroll: input::Scroll,
     panel_scroll: input::Scroll,
     drag: Option<Module>,
     audio_drag: Option<(u64, String, String)>,
@@ -380,7 +383,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         shell,
         modifiers: Modifiers::default(),
         focused_output: None,
-        scroll: 0.0,
+        scroll: input::Scroll::default(),
         panel_scroll: input::Scroll::default(),
         drag: None,
         audio_drag: None,
@@ -402,6 +405,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.sync_outputs();
     if menus_only {
         queue.roundtrip(&mut app)?;
+        app.focused_output = modules::workspaces::focused_output();
     }
     if let Some(command) = initial_menu {
         app.command(&command);
@@ -469,14 +473,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl App {
-    /// Samples CPU, memory and disk only while a bar or panel draws them.
+    /// Samples only what a bar or panel currently draws.
     fn sync_metrics_demand(&mut self) {
-        let visible = self.bars.iter().any(|b| !b.minimal && !b.motion)
-            || self
-                .floating
-                .as_ref()
-                .is_some_and(|f| f.panel.kind.shows_system_metrics());
-        self.metrics.show_detailed(visible);
+        let panel = self.floating.as_ref().map(|f| &f.panel.kind);
+        self.metrics.request(modules::Demand {
+            system: self.bars.iter().any(|b| !b.minimal && !b.motion)
+                || panel.is_some_and(Kind::shows_system_metrics),
+            signal: matches!(panel, Some(Kind::Network)),
+        });
     }
     fn controls_kind(&mut self) -> Kind {
         Kind::Shell(Box::new(shell::Model::new(
@@ -507,6 +511,22 @@ impl App {
                     .position(|b| b.view.hover.is_some() && !b.minimal)
             })
             .or_else(|| self.bars.iter().position(|b| !b.minimal))
+    }
+    /// Runs a request from outside the bar on the output that has focus.
+    /// Later navigation stays with the panel, wherever focus moves.
+    fn on_output(&mut self, output: Option<String>, open: impl FnOnce(&mut Self)) {
+        self.focused_output = output;
+        open(self);
+        if let Some(f) = &self.floating {
+            self.focused_output = Some(f.name.clone());
+        }
+    }
+    /// The open panel, unless a request should move it to another output.
+    fn local_panel(&self) -> Option<&Floating> {
+        let target = self.focused_bar().map(|index| &self.bars[index].name);
+        self.floating
+            .as_ref()
+            .filter(|f| !f.panel.closing && Some(&f.name) == target)
     }
     fn command(&mut self, command: &str) {
         if let Some(request) = command.strip_prefix("launcher/") {
@@ -568,10 +588,9 @@ impl App {
             eprintln!("bar-page {page:?}");
         }
         if toggle
-            && self.floating.as_ref().is_some_and(|f| {
-                !f.panel.closing
-                    && matches!(&f.panel.kind, Kind::Shell(model) if model.page == page)
-            })
+            && self
+                .local_panel()
+                .is_some_and(|f| matches!(&f.panel.kind, Kind::Shell(model) if model.page == page))
         {
             self.close();
             return;
@@ -657,6 +676,7 @@ impl App {
                 && let Kind::Shell(model) = &mut f.panel.kind
             {
                 model.query = query.into();
+                model.search_focused = true;
                 model.filter();
                 if page == shell::Page::Clipboard {
                     model.clipboard.searching = true;
@@ -688,6 +708,7 @@ impl App {
         model.provider = name;
         model.title = search::title(provider).into();
         model.query = query.into();
+        model.graph.fit(&self.theme, self.bars[index].canvas.scale);
         self.shell.query(&mut model);
         self.open_notch(index, Kind::Shell(Box::new(model)));
     }
@@ -698,7 +719,7 @@ impl App {
         let mut model =
             shell::Model::new(shell::Page::Picker, self.shell.provider(""), &self.theme);
         model.title = request.options.title.clone();
-        model.query = request.options.query.clone();
+        model.query = request.options.query.as_str().into();
         model.search_focused = request.options.input_only || !model.query.is_empty();
         let entries = std::sync::Arc::get_mut(&mut request)
             .map(|request| std::mem::take(&mut request.options.entries))
@@ -869,6 +890,7 @@ impl App {
                     }
                     Err(error) => model.error = error,
                 }
+                model.conversion = convert::answer(&model.entries).cloned();
                 model.filter();
                 self.shell.images(model);
             }
@@ -882,6 +904,7 @@ impl App {
                     );
                 }
                 model.loading = false;
+                model.conversion = None;
                 model.filtered = filtered;
                 if model.page == shell::Page::Clipboard {
                     model.filtered.retain(|&i| {
@@ -1022,6 +1045,7 @@ impl App {
             {
                 model.images_pending = !complete;
                 model.images = images;
+                model.keep_graph();
             }
             _ => return,
         }
@@ -1085,7 +1109,7 @@ impl App {
                     if matches!(command[3].as_str(), "create" | "search") {
                         model.query.clear();
                     } else if matches!(command[3].as_str(), "save" | "save_next") {
-                        model.clear_after_action = Some(model.query.clone());
+                        model.clear_after_action = Some(model.query.to_string());
                     }
                 }
                 model.refreshing = true;
@@ -1179,29 +1203,28 @@ impl App {
         }
     }
     fn key(&mut self, event: KeyEvent) {
+        let input = if self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo {
+            None
+        } else {
+            event.utf8.as_deref()
+        };
         if let Some(f) = &mut self.floating
             && let Kind::Prompt(model) = &mut f.panel.kind
         {
             match event.keysym {
                 Keysym::Return | Keysym::KP_Enter | Keysym::Escape => {
-                    let _ = model.request.response.try_send(
-                        (event.keysym != Keysym::Escape).then(|| std::mem::take(&mut model.value)),
-                    );
+                    let _ = model
+                        .request
+                        .response
+                        .try_send((event.keysym != Keysym::Escape).then(|| model.value.take()));
                     f.panel.kind = *model.previous.clone();
                 }
-                Keysym::BackSpace => {
-                    model.value.pop();
-                }
                 Keysym::u if self.modifiers.ctrl => model.value.clear(),
-                _ if !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo => {
-                    if let Some(value) = event.utf8
-                        && model.value.len() + value.len() <= 1024
-                        && !value.chars().any(char::is_control)
-                    {
-                        model.value.push_str(&value);
+                key => {
+                    if !model.value.move_caret(key) {
+                        model.value.edit(key, input, 1024);
                     }
                 }
-                _ => {}
             }
             f.canvas.request(f.window.wl_surface(), &self.qh);
             return;
@@ -1257,6 +1280,16 @@ impl App {
                 f.canvas.request(f.window.wl_surface(), &self.qh);
                 return;
             }
+        }
+        if let Some(f) = &mut self.floating
+            && !f.panel.closing
+            && let Kind::Shell(model) = &mut f.panel.kind
+            && model.editing()
+            && !model.query.is_empty()
+            && model.query.move_caret(event.keysym)
+        {
+            f.canvas.request(f.window.wl_surface(), &self.qh);
+            return;
         }
         if !self.modifiers.alt && !self.modifiers.logo {
             let input = if let Some(f) = &mut self.floating
@@ -1393,6 +1426,7 @@ impl App {
         }
         if model.page == shell::Page::Notifications
             && keysym == Keysym::Delete
+            && !model.editing()
             && let Some(&i) = model.filtered.get(model.selected)
             && model.entries[i].keywords == "active"
             && let Some(id) = model.entries[i].id.strip_prefix("notification/")
@@ -1418,7 +1452,6 @@ impl App {
             }
             return;
         }
-        let previous_query = model.query.clone();
         match keysym {
             Keysym::Return | Keysym::KP_Enter => {
                 self.activate();
@@ -1454,39 +1487,29 @@ impl App {
             Keysym::Left => model.navigate(-1),
             Keysym::Home => model.navigate(-(model.filtered.len() as i32)),
             Keysym::End => model.navigate(model.filtered.len() as i32),
-            Keysym::BackSpace => {
-                model.query.pop();
-            }
-            _ if self.modifiers.ctrl && event.keysym == Keysym::u => {
-                model.query.clear();
-            }
-            _ if !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo => {
-                if let Some(value) = event.utf8
-                    && model.query.len() < 256
-                    && !value.chars().any(char::is_control)
-                {
-                    model.query.push_str(&value);
+            _ => {
+                if !model.query.edit(keysym, input, 256) {
+                    return;
+                }
+                if !matches!(keysym, Keysym::BackSpace | Keysym::Delete) {
                     model.search_focused = true;
                 }
+                if model.page == shell::Page::Apps
+                    && let Some(query) = model.query.strip_prefix('$').map(str::to_owned)
+                {
+                    model.query.clear();
+                    model.filter();
+                    self.remember_parent();
+                    self.show_provider("clipboard", query.trim_start());
+                    return;
+                }
+                if !model.large_clipboard_query()
+                    && !matches!(model.page, shell::Page::Apps | shell::Page::Search)
+                {
+                    model.filter();
+                }
+                self.shell.query(model);
             }
-            _ => return,
-        }
-        if model.query != previous_query {
-            if model.page == shell::Page::Apps
-                && let Some(query) = model.query.strip_prefix('$').map(str::to_owned)
-            {
-                model.query.clear();
-                model.filter();
-                self.remember_parent();
-                self.show_provider("clipboard", query.trim_start());
-                return;
-            }
-            if !model.large_clipboard_query()
-                && !matches!(model.page, shell::Page::Apps | shell::Page::Search)
-            {
-                model.filter();
-            }
-            self.shell.query(model);
         }
         self.shell.images(model);
         f.canvas.request(f.window.wl_surface(), &self.qh);
@@ -1671,13 +1694,15 @@ impl App {
         }
     }
     fn return_to(&mut self, matches: impl Fn(&Kind) -> bool) -> bool {
-        let Some(f) = self.floating.as_mut().filter(|f| !f.panel.closing) else {
+        let Some(index) = self
+            .local_panel()
+            .and_then(|f| f.parents.iter().rposition(|parent| matches(&parent.kind)))
+        else {
             return false;
         };
-        let Some(index) = f.parents.iter().rposition(|parent| matches(&parent.kind)) else {
-            return false;
-        };
-        f.parents.truncate(index + 1);
+        if let Some(f) = &mut self.floating {
+            f.parents.truncate(index + 1);
+        }
         self.back();
         true
     }
@@ -1689,6 +1714,7 @@ impl App {
     ) {
         if let Kind::Shell(model) = &mut kind {
             model.sync_media(&self.data);
+            model.graph.fit(&self.theme, self.bars[index].canvas.scale);
             if model.page == shell::Page::Clipboard {
                 model.clipboard.size = self.bars[index].clipboard_size;
                 model.clipboard.reveal(model.selected, model.filtered.len());
@@ -2072,6 +2098,10 @@ impl App {
                 motion,
             });
         }
+        self.track_workspaces();
+    }
+    /// Reads workspace state only for the outputs that show it.
+    fn track_workspaces(&self) {
         let _ = self.workspaces.send(
             self.bars
                 .iter()
@@ -2079,6 +2109,17 @@ impl App {
                 .map(|b| b.name.clone())
                 .collect(),
         );
+    }
+    /// Drops a panel whose bar has gone, for example with its monitor.
+    fn bars_removed(&mut self) {
+        if self
+            .floating
+            .as_ref()
+            .is_some_and(|f| !self.bars.iter().any(|b| b.name == f.name))
+        {
+            self.floating = None;
+        }
+        self.track_workspaces();
     }
     fn request_all(&mut self) {
         self.request_views(|_| true, true);
@@ -2160,13 +2201,12 @@ impl App {
             );
         let compact_before = compact_source.then(|| render::motion_data_signature(&self.data));
         match update {
-            Update::Picker(request) => {
-                self.show_picker(request);
+            Update::Picker(request, output) => {
+                self.on_output(output, |app| app.show_picker(request));
                 return;
             }
             Update::Command(command, output) => {
-                self.focused_output = output;
-                self.command(&command);
+                self.on_output(output, |app| app.command(&command));
                 return;
             }
             Update::Prompt(request) => {
@@ -2178,7 +2218,7 @@ impl App {
                         std::mem::replace(&mut f.panel.kind, Kind::Tooltip(String::new()));
                     f.panel.kind = Kind::Prompt(prompt::Model {
                         request,
-                        value: String::new(),
+                        value: editor::LineEdit::default(),
                         previous: Box::new(previous),
                     });
                     morph.auto_hide = false;
@@ -2805,7 +2845,7 @@ impl App {
             return;
         }
         self.bars[index].view.hover = module;
-        self.scroll = 0.0;
+        self.scroll = input::Scroll::default();
         self.hover_generation = self.hover_generation.wrapping_add(1);
         if self
             .floating
@@ -2823,6 +2863,11 @@ impl App {
         let name = self.bars[index].name.clone();
         if self.theme.motion() {
             return;
+        }
+        if let Some(Module::Tray(n)) = module
+            && let Some(item) = self.data.tray.get(n)
+        {
+            self.tray.send(TrayAction::Refresh(item.address.clone()));
         }
         if let Some(module) = module {
             let _ = self.handle.insert_source(
@@ -3123,9 +3168,11 @@ impl App {
             Module::Workspace(_) => {
                 let b = &self.bars[index];
                 if b.view.available {
+                    // Motion shows this output's workspaces, Clean all of them.
+                    let scope = if b.motion { 'm' } else { 'e' };
                     modules::workspaces::switch_workspace(
                         &b.name,
-                        &format!("e{notches:+}"),
+                        &format!("{scope}{notches:+}"),
                         b.view.space.as_deref(),
                     );
                 }
@@ -3144,6 +3191,20 @@ impl App {
     }
     fn popup_click(&mut self, x: f32, y: f32) {
         let (x, y) = self.content_position(x, y);
+        if let Some(f) = &mut self.floating
+            && let Kind::Prompt(model) = &mut f.panel.kind
+        {
+            if (52.0..90.0).contains(&y) {
+                model.field().place(
+                    &mut model.value,
+                    &mut self.text,
+                    x,
+                    self.theme.scale * f.canvas.scale,
+                );
+                f.canvas.request(f.window.wl_surface(), &self.qh);
+            }
+            return;
+        }
         let action = self.floating.as_ref().and_then(|f| {
             if let Kind::Overview(model) = &f.panel.kind {
                 model.hit(x, y, &self.data)
@@ -3236,19 +3297,33 @@ impl App {
                     }
                 }
             }
-            if let Some(page) = shell::Model::tab(x, y, model.size().0 as f32) {
+            let width = model.size().0 as f32;
+            if !model.input_only()
+                && let Some(page) = shell::Model::tab(x, y, width)
+            {
                 self.show_page(page, false);
                 return;
             }
-            if model.page.has_list_search() {
-                model.search_focused = y < 48.0;
-                if model.search_focused {
-                    f.canvas.request(f.window.wl_surface(), &self.qh);
-                    return;
+            if y < 48.0 {
+                model.search_focused = true;
+                if model.page == shell::Page::Clipboard {
+                    model.clipboard.searching = true;
                 }
+                model.search_field(width).place(
+                    &mut model.query,
+                    &mut self.text,
+                    x,
+                    self.theme.scale * f.canvas.scale,
+                );
+                f.canvas.request(f.window.wl_surface(), &self.qh);
+                return;
+            }
+            if model.page.has_list_search() && !model.input_only() {
+                model.search_focused = false;
+                f.canvas.request(f.window.wl_surface(), &self.qh);
             }
             if model.page == shell::Page::Clipboard {
-                model.clipboard.searching = y < 48.0;
+                model.clipboard.searching = false;
                 let layout = model.clipboard.layout();
                 if let Some(category) = clipboard::Layout::category_at(x, y) {
                     model.clipboard.category = category;
@@ -3400,7 +3475,11 @@ impl CompositorHandler for App {
 }
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        let count = self.bars.len();
         self.bars.retain(|b| &b.layer != layer);
+        if self.bars.len() != count {
+            self.bars_removed();
+        }
         if self.floating.as_ref().is_some_and(|f| {
             f.morph.as_ref().is_some_and(|m| &m.backdrop.layer == layer)
                 || matches!(&f.window, FloatingWindow::Overlay(menu) if menu == layer)
@@ -3536,13 +3615,7 @@ impl OutputHandler for App {
         output: wl_output::WlOutput,
     ) {
         self.bars.retain(|b| b.output != output);
-        if self
-            .floating
-            .as_ref()
-            .is_some_and(|f| !self.bars.iter().any(|b| b.name == f.name))
-        {
-            self.floating = None;
-        }
+        self.bars_removed();
     }
 }
 impl SeatHandler for App {
@@ -3954,14 +4027,7 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
-                    let notches = if vertical.discrete != 0 {
-                        vertical.discrete
-                    } else {
-                        self.scroll += vertical.absolute;
-                        let n = (self.scroll / 10.0).trunc() as i32;
-                        self.scroll -= n as f64 * 10.0;
-                        n
-                    };
+                    let notches = self.scroll.steps_every(10.0, vertical);
                     if let Some(m) = module {
                         self.wheel(i, m, notches);
                     }

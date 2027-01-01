@@ -7,6 +7,15 @@ controls, notifications, keybindings, clipboard history and the desktop menu tre
 in this renderer. Walker is no longer required or started. On NixOS, menu shortcuts call the
 packaged Rust executable directly.
 
+Every connected output gets a bar by default, including one plugged in later.
+`desktop.outputs` in the Home Manager configuration, or `bar-outputs.json`, can
+select outputs by name instead. Menu shortcuts and command-line dialogs open on the
+focused output. Repeating a shortcut there closes its page; using it from another
+output moves the page to that output.
+
+Each output shows its own workspaces, and scrolling over Motion's strip stays within
+them.
+
 The tenth workspace is labeled `0` while retaining workspace ID 10. Motion's
 compact controls use full-height targets and assign the space between icons to
 the nearest control without enlarging the notch.
@@ -18,10 +27,17 @@ Large catalogs and provider queries run on a worker with one pending request;
 new typing supersedes stale work. Idle matching workers sleep.
 
 Launcher prefixes are `/` for modes, `.` for files, `:` for symbols, `=` for the
-calculator, `@` for web search, `>` for commands, `$` for clipboard and `gh ` for
-repositories. Named modes also include Unicode and tasks. Ctrl+O opens item and
+calculator, `@` for web search, `>` for commands, `$` for clipboard, `gh ` for
+repositories and `plot ` for graphs, which are drawn while you type. Conversions such
+as `5 m to cm` and `29.18 euro to dkk` need no prefix. Named modes also
+include Unicode and tasks. Ctrl+O opens item and
 provider actions, including running commands in a terminal, calculator history
 and task creation. Ctrl+Y activates a result while keeping the picker open.
+
+Click in the search text to place the blue caret. Left/Right move it through
+the text, and Home/End jump to either end. Backspace removes the character
+before the caret and Delete removes the one after it. Long lines scroll to
+keep the caret visible.
 
 Ctrl+J/K moves down/up, Ctrl+D/U moves half a page, and Enter opens the selected
 result. Dashboard and clipboard navigation also support plain hjkl. In the
@@ -41,19 +57,21 @@ The default is Clean. Retired selections fall back to Clean. Hidden bars stay
 hidden, and changing styles reloads the running process with SIGUSR2.
 Theme and font changes use the same reload path.
 
-Clean always shows workspaces 1–10 and keeps Wi-Fi to an icon, with connection
-details in its tooltip. Its native menus open in the center of the focused output,
+Clean always shows workspaces 1–10, followed by any higher ones on that output, and
+keeps Wi-Fi to an icon, with connection details in its tooltip. Its native menus open in the center of the focused output,
 including above fullscreen applications. CPU opens Mission Center. Clean volume opens the configured audio application;
 Motion volume opens output and microphone sliders. Right clicking volume toggles
 mute. Microphone clicks toggle its mute state. Scrolling changes output volume by
 10% or microphone volume by 5%. Clean clock clicks toggle the date format; Motion
 clock opens a month calendar with previous/next navigation. Controls also exposes
 audio, calendar, battery and system panels. Ctrl+Space and Super+Space open the
-selected style’s launcher. Tab cycles panels, arrows select results and Enter applies the selection. Escape
+selected style’s launcher. Tab cycles panels, Up/Down select results and Enter applies the selection. Escape
 returns to the parent, and outside clicks dismiss the complete stack. Tray items support activation, secondary activation,
 scrolling, context menus, submenus, separators, disabled entries, and toggles.
 Tray icons load from SNI pixmaps or PNG/SVG icon theme files. Symbolic icons
-follow the foreground color without recoloring application icons.
+follow the foreground color without recoloring application icons. Titles are read
+when hover text shows them, so an application that rewrites its title every second
+does not wake the bar.
 
 Hovering Motion opens a panel after 70 ms. Volume and microphone open Sound,
 battery opens Battery, Wi-Fi opens connection status, and the clock opens Calendar. The rest of the notch opens
@@ -69,7 +87,8 @@ the panel receive keyboard input. Escape and outside clicks dismiss it immediate
 and prevent the same pointer position from reopening it.
 
 Wi-Fi uses the existing iwd system service for connection changes. Signal strength
-comes from the kernel wireless statistics during the existing metrics update.
+comes from the kernel wireless statistics. It is read together with the battery every
+ten seconds, or every two seconds while the connection panel shows it.
 The connection panel opens the configured network settings application.
 Mouse wheels use their discrete or high resolution steps; continuous touchpad
 deltas accumulate before advancing a row or card. Stop frames do not move the

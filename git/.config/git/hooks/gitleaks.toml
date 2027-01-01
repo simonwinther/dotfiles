@@ -1,0 +1,12 @@
+# What check-secrets looks for: the default rules of gitleaks and what they miss.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "password-in-address"
+description = "A login with its password, as in imaps://name:password@example.org"
+regex = '''[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@"'<>]+:([^\s/@"'<>${}]{8,})@'''
+secretGroup = 1
+# Leaves out placeholders such as "password" and "postgres".
+entropy = 2.8
+keywords = ["://"]

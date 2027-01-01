@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -278,15 +278,14 @@ pub fn new_session() -> String {
 }
 
 /// Each session's newest trail, ordered by when it was last written.
-fn records(path: &Path) -> Vec<Record> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
+/// Skip damaged lines individually. Never rewrite a log after an I/O failure.
+fn records(path: &Path) -> io::Result<Vec<Record>> {
+    let bytes = fs::read(path)?;
     let mut records: Vec<Option<Record>> = Vec::new();
     let mut latest: HashMap<String, usize> = HashMap::new();
-    for value in text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    for value in bytes
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
     {
         let Some(trail) = Trail::from_json(&value) else {
             continue;
@@ -299,7 +298,7 @@ fn records(path: &Path) -> Vec<Record> {
         }
         records.push(Some(Record { session, trail }));
     }
-    records.into_iter().flatten().collect()
+    Ok(records.into_iter().flatten().collect())
 }
 
 /// Every readable trail, oldest first. Damaged lines are skipped.
@@ -311,6 +310,7 @@ pub fn load(path: &Path) -> Vec<Trail> {
 /// Trails from sessions other than `session`, oldest first.
 pub fn load_except(path: &Path, session: &str) -> Vec<Trail> {
     records(path)
+        .unwrap_or_default()
         .into_iter()
         .filter(|record| record.session.as_deref() != Some(session))
         .map(|record| record.trail)
@@ -330,16 +330,26 @@ pub fn save(path: &Path, session: &str, trail: &Trail) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut line = value.to_string();
-    line.push('\n');
-    OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .mode(0o600)
-        .open(path)?
-        .write_all(line.as_bytes())?;
-    if fs::metadata(path)?.len() > COMPACT_BYTES {
-        let records = records(path);
+        .open(path)?;
+    let size = file.metadata()?.len();
+    let mut line = value.to_string();
+    // Keep an interrupted final record from swallowing the next append.
+    if size > 0 {
+        let mut last = [0];
+        file.read_exact_at(&mut last, size - 1)?;
+        if last[0] != b'\n' {
+            line.insert(0, '\n');
+        }
+    }
+    line.push('\n');
+    file.write_all(line.as_bytes())?;
+    if size + line.len() as u64 > COMPACT_BYTES {
+        let records = records(path)?;
         let keep = records.len().saturating_sub(KEPT_TRAILS);
         rewrite(path, &records[keep..])?;
     }
@@ -348,7 +358,7 @@ pub fn save(path: &Path, session: &str, trail: &Trail) -> io::Result<()> {
 
 /// Removes every trail that `matches` accepts.
 pub fn forget(path: &Path, matches: impl Fn(&Trail) -> bool) -> io::Result<()> {
-    let records: Vec<_> = records(path)
+    let records: Vec<_> = records(path)?
         .into_iter()
         .filter(|record| !matches(&record.trail))
         .collect();
@@ -527,7 +537,7 @@ mod tests {
             .open(&path)
             .unwrap()
             .write_all(
-                b"{broken\n{\"at\":1,\"steps\":[{\"view\":\"pdfs\",\"root\":\"relative\"}]}\n",
+                b"{broken\n\xff\n{\"at\":1,\"steps\":[{\"view\":\"pdfs\",\"root\":\"relative\"}]}\n",
             )
             .unwrap();
         save(&path, "", &closed).unwrap();
@@ -540,6 +550,40 @@ mod tests {
 
         forget(&path, |t| Ranking::Recent.covers(t, &lecture)).unwrap();
         assert_eq!(load(&path).len(), 1);
+    }
+
+    #[test]
+    fn compaction_keeps_valid_trails_and_the_first_append_after_an_interrupted_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let mut bytes = Vec::new();
+        let mut previous = trail(0, vec![step(View::Pdfs, "/h", &"x".repeat(400))], None);
+        for at in 0..=KEPT_TRAILS {
+            previous.at = at as u64;
+            writeln!(bytes, "{}", previous.to_json().unwrap()).unwrap();
+        }
+        assert!(bytes.len() as u64 > COMPACT_BYTES);
+        bytes.extend_from_slice(b"{\"query\":\"\xc3");
+        fs::write(&path, bytes).unwrap();
+
+        let newest = trail(9000, vec![step(View::Pdfs, "/h", "æ")], None);
+        save(&path, "latest", &newest).unwrap();
+        let kept = load(&path);
+        assert_eq!(kept.len(), KEPT_TRAILS);
+        assert_eq!(kept[0].at, 2);
+        assert_eq!(kept.last(), Some(&newest));
+        assert_eq!(kept[KEPT_TRAILS - 2], previous);
+        assert!(fs::read_to_string(&path).is_ok());
+    }
+
+    #[test]
+    fn forget_does_not_replace_a_log_it_cannot_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        assert!(load(&path).is_empty());
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert!(forget(&path, |_| true).is_err());
+        assert!(path.is_symlink());
     }
 
     #[test]

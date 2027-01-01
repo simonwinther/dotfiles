@@ -825,7 +825,7 @@ def apply_wallpaper(command, image, output, duration):
     raise ValueError(f"The wallpaper renderer did not display: {image}")
 
 
-def default_wallpaper(value):
+def default_wallpaper(value, *, fallback=None):
     # Older per-output selections also overwrote the top-level wallpaper.
     saved = value.get("wallpapers", {}).get("*") or value.get("wallpaper")
     if saved:
@@ -833,7 +833,7 @@ def default_wallpaper(value):
     background = STATE / "background"
     if background.is_symlink():
         return str(background.resolve())
-    return settings().get("defaultWallpaper", "")
+    return settings().get("defaultWallpaper", "") if fallback is None else fallback
 
 
 def wallpaper(args):
@@ -1971,6 +1971,17 @@ def keybindings():
         run_application(["desktop-bar-native", "--menu", "keybindings"])
 
 
+def seed_appearance(defaults):
+    """Fill missing choices without replacing a saved global or per-output wallpaper."""
+    with state_lock():
+        saved = load_state()
+        image = default_wallpaper(saved, fallback=defaults["wallpaper"])
+        seeded = {**defaults, "wallpaper": image, **saved}
+        seeded["wallpapers"] = {"*": image, **saved.get("wallpapers", {})}
+        if seeded != saved:
+            save_state(seeded)
+
+
 def seed_preferences():
     for kind, destination in [("config", CONFIG), ("state", STATE), ("home", HOME)]:
         defaults = DATA / "desktop-defaults" / kind
@@ -2020,6 +2031,8 @@ def prepare_break_reminders():
     source = preferences.read_text()
     import tomllib
     coop = tomllib.loads(source).get("coop", {})
+    if not isinstance(coop, dict) or not all(isinstance(coop.get(key, ""), str) for key in ("mode", "room_token")):
+        raise ValueError("Invalid [coop] preferences")
     if coop.get("mode") not in ("host", "guest") or coop.get("room_token"):
         return
     # A private invite must be configured before enabling authenticated co-op.
@@ -2035,7 +2048,11 @@ def integrate():
     import shutil
     seed_preferences()
     seed_application_preferences()
-    prepare_break_reminders()
+    try:
+        prepare_break_reminders()
+    except (OSError, ValueError, RecursionError):
+        # A parser error can quote a private invite. Keep the rest of the session available.
+        print(f"desktopctl: could not prepare {CONFIG / 'breakd/config.toml'}", file=sys.stderr)
     for template, executable in (
         ("native-host.json", "chatgpt-dictate-audio-duck-host"),
         ("project-picker-native-host.json", "project-picker-host"),

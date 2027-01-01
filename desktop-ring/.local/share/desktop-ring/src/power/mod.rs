@@ -4,11 +4,73 @@ use std::time::Duration;
 use tokio::process::Command;
 use zbus::{Connection, Proxy};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Lock,
+    Sleep,
+    Logout,
+    Restart,
+    Shutdown,
+}
+impl PowerAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lock => "Lock",
+            Self::Sleep => "Sleep",
+            Self::Logout => "Log out",
+            Self::Restart => "Restart",
+            Self::Shutdown => "Shut down",
+        }
+    }
+    /// The same commands as the desktop's system menu.
+    fn command(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Lock => ("systemctl", &["--user", "start", "desktop-lock.service"]),
+            Self::Sleep => ("systemctl", &["--no-block", "suspend"]),
+            Self::Logout => ("uwsm", &["stop"]),
+            Self::Restart => ("systemctl", &["reboot"]),
+            Self::Shutdown => ("systemctl", &["poweroff"]),
+        }
+    }
+}
+
+/// How power-profiles-daemon balances speed against heat and battery life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Profile {
+    PowerSaver,
+    Balanced,
+    Performance,
+}
+impl Profile {
+    pub const ALL: [Self; 3] = [Self::Performance, Self::Balanced, Self::PowerSaver];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Power saver",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PowerState {
     pub available: bool,
     pub can_suspend: bool,
     pub error: Option<String>,
+    /// The active profile, and those that this hardware supports.
+    #[serde(default)]
+    pub profile: Option<Profile>,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
 }
 
 pub type Inhibitor = (String, String, String, String, u32, u32);
@@ -31,18 +93,72 @@ pub async fn discover() -> PowerState {
     .await
     .context("Sleep capability query timed out")
     .and_then(|r| r);
+    let (profile, profiles) = profiles().await;
+    let state = PowerState {
+        profile,
+        profiles,
+        ..Default::default()
+    };
     match result {
         Ok(capability) => PowerState {
             available: true,
             can_suspend: matches!(capability.as_str(), "yes" | "challenge"),
             error: (!matches!(capability.as_str(), "yes" | "challenge"))
                 .then(|| "Sleep is unavailable for this session".into()),
+            ..state
         },
         Err(e) => PowerState {
             error: Some(format!("Sleep: {e}")),
-            ..Default::default()
+            ..state
         },
     }
+}
+
+async fn profiles_daemon(connection: &Connection) -> Result<Proxy<'_>> {
+    Ok(Proxy::new(
+        connection,
+        "org.freedesktop.UPower.PowerProfiles",
+        "/org/freedesktop/UPower/PowerProfiles",
+        "org.freedesktop.UPower.PowerProfiles",
+    )
+    .await?)
+}
+
+/// The active and the supported profiles. Machines without the daemon have none.
+pub async fn profiles() -> (Option<Profile>, Vec<Profile>) {
+    type Properties = Vec<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>;
+    let read = async {
+        let connection = Connection::system().await?;
+        let proxy = profiles_daemon(&connection).await?;
+        let active: String = proxy.get_property("ActiveProfile").await?;
+        let supported: Properties = proxy.get_property("Profiles").await?;
+        let supported: Vec<String> = supported
+            .into_iter()
+            .filter_map(|mut profile| profile.remove("Profile")?.try_into().ok())
+            .collect();
+        let known = |name: &str| Profile::ALL.into_iter().find(|p| p.name() == name);
+        let all = Profile::ALL.into_iter();
+        anyhow::Ok((
+            known(&active),
+            all.filter(|p| supported.iter().any(|name| name == p.name()))
+                .collect(),
+        ))
+    };
+    match tokio::time::timeout(Duration::from_secs(3), read).await {
+        Ok(Ok(profiles)) => profiles,
+        _ => Default::default(),
+    }
+}
+
+pub async fn set_profile(profile: Profile) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let connection = Connection::system().await?;
+        let proxy = profiles_daemon(&connection).await?;
+        proxy.set_property("ActiveProfile", profile.name()).await?;
+        Ok(())
+    })
+    .await
+    .context("The power profile did not change in time")?
 }
 
 pub fn has_sleep_guard(inhibitors: &[Inhibitor], pid: u32) -> bool {
@@ -61,15 +177,34 @@ pub async fn prepare() -> Result<()> {
     .context("Sleep protection check timed out")?
 }
 
-pub async fn suspend() -> Result<()> {
+pub async fn run(action: PowerAction) -> Result<()> {
     // Authentication may require user input. The daemon runs this off its event
     // loop after acknowledging the selection so the exclusive menu can close.
     tokio::time::timeout(Duration::from_secs(120), async {
-        let connection = Connection::system().await?;
-        suspend_on(&connection, std::ffi::OsStr::new("systemctl")).await
+        if action == PowerAction::Sleep {
+            let connection = Connection::system().await?;
+            return suspend_on(&connection, std::ffi::OsStr::new("systemctl")).await;
+        }
+        let (program, args) = action.command();
+        execute(std::ffi::OsStr::new(program), args).await
     })
     .await
-    .context("Sleep authorization timed out")?
+    .context("Authorization timed out")?
+}
+
+async fn execute(program: &std::ffi::OsStr, args: &[&str]) -> Result<()> {
+    let output = Command::new(program)
+        .kill_on_drop(true)
+        .args(args)
+        .output()
+        .await
+        .with_context(|| format!("Cannot run {}", program.display()))?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 async fn check_on(connection: &Connection, systemctl: &std::ffi::OsStr) -> Result<()> {
@@ -108,26 +243,14 @@ async fn check_on(connection: &Connection, systemctl: &std::ffi::OsStr) -> Resul
 
 async fn suspend_on(connection: &Connection, systemctl: &std::ffi::OsStr) -> Result<()> {
     check_on(connection, systemctl).await?;
-    let output = Command::new(systemctl)
-        .kill_on_drop(true)
-        .args(["--no-block", "suspend"])
-        .output()
-        .await
-        .context("Cannot request sleep")?;
-    ensure!(
-        output.status.success(),
-        "Sleep failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
+    execute(systemctl, PowerAction::Sleep.command().1).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{
-        io::{BufRead, BufReader},
-        os::unix::fs::PermissionsExt,
+        io::{BufRead, BufReader, Write},
         process::{Child, Stdio},
         sync::{Arc, Mutex},
     };
@@ -149,6 +272,21 @@ mod tests {
         fn list_inhibitors(&self) -> Vec<Inhibitor> {
             self.0.lock().unwrap().1.clone()
         }
+    }
+
+    /// Leaves the writing to another process. Tests that start programs meanwhile would
+    /// inherit a file opened here, and Linux refuses to run files open for writing.
+    fn script(path: &std::path::Path, text: &str) {
+        let mut writer = std::process::Command::new("install")
+            .args(["-m", "700", "/dev/stdin"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        input.write_all(text.as_bytes()).unwrap();
+        drop(input);
+        assert!(writer.wait().unwrap().success());
     }
 
     #[tokio::test]
@@ -192,8 +330,13 @@ mod tests {
         let binary = folder.join("systemctl");
         let marker = folder.join("suspend-requested");
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        std::fs::write(&binary, format!("#!{shell}\ncase \"$*\" in\n'--user show --property=MainPID --value desktop-hypridle.service') echo 42;;\n'--no-block suspend') echo requested > '{}' ;;\n*) exit 9;;\nesac\n", marker.display())).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        script(
+            &binary,
+            &format!(
+                "#!{shell}\ncase \"$*\" in\n'--user show --property=MainPID --value desktop-hypridle.service') echo 42;;\n'--no-block suspend') echo requested > '{}' ;;\n*) exit 9;;\nesac\n",
+                marker.display()
+            ),
+        );
         assert!(
             suspend_on(&client, binary.as_os_str())
                 .await
@@ -222,13 +365,12 @@ mod tests {
         state.lock().unwrap().0 = "challenge".into();
         suspend_on(&client, binary.as_os_str()).await.unwrap();
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "requested\n");
-        std::fs::write(
+        script(
             &binary,
-            format!(
+            &format!(
                 "#!{shell}\ncase \"$1\" in --user) echo 42;; *) echo denied >&2; exit 1;; esac\n"
             ),
-        )
-        .unwrap();
+        );
         assert!(
             suspend_on(&client, binary.as_os_str())
                 .await

@@ -77,10 +77,11 @@ shell-integration-features = no-cursor
 
 # Paste text in Ghostty. With an image-only clipboard, pass the shortcut
 # through so the foreground application can read the image.
+# Use Ctrl+Q for Neovim's visual block mode when the clipboard has text.
 keybind = performable:ctrl+v=paste_from_clipboard
 keybind = performable:ctrl+shift+v=paste_from_clipboard
 
-# Ctrl+C copies a selection; without one it still sends SIGINT.
+# Without a selection, Ctrl+C still sends SIGINT.
 keybind = performable:ctrl+c=copy_to_clipboard
 
 # Remove the default Ctrl+Shift+C binding.

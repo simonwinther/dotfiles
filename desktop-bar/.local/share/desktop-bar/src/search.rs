@@ -24,20 +24,25 @@ pub const PROVIDERS: &[&str] = &[
     "unicode",
     "websearch",
     "todo",
+    "plot",
     "providerlist",
     "menus:repositories",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub providers: Vec<String>,
     pub query: String,
+    /// What a provider has to know besides the query.
+    #[serde(default)]
+    pub mode: String,
 }
 impl Request {
     pub fn launcher(provider: &str, query: &str) -> Self {
         let (provider, query) = if provider.is_empty() || provider == "apps" {
             [
                 ("gh ", "menus:repositories"),
+                ("plot ", "plot"),
                 ("/", "providerlist"),
                 (".", "files"),
                 (":", "symbols"),
@@ -59,6 +64,7 @@ impl Request {
         Self {
             providers: provider.split(',').map(str::to_owned).collect(),
             query: query.into(),
+            ..Default::default()
         }
     }
 }
@@ -73,6 +79,7 @@ pub fn title(provider: &str) -> &str {
         "unicode" => "Unicode",
         "websearch" => "Web search",
         "todo" => "Tasks",
+        "plot" => "Plot",
         "providerlist" => "Search modes",
         "menus:repositories" => "Repositories",
         _ => "Search",
@@ -86,6 +93,7 @@ struct Item {
     text: String,
     subtext: String,
     icon: String,
+    preview: String,
     provider: String,
     actions: Vec<String>,
     state: Vec<String>,
@@ -101,6 +109,7 @@ pub fn action_label(action: &str) -> &str {
         "new_instance" => "Open new instance",
         "opendir" => "Open containing folder",
         "copypath" => "Copy path",
+        "copypicture" => "Copy picture",
         "copyfile" => "Copy file link",
         "runterminal" => "Run in terminal",
         "run_cmd" => "Copy symbol",
@@ -116,6 +125,7 @@ pub fn action_label(action: &str) -> &str {
         "active" => "Start task",
         "inactive" => "Pause task",
         "copy" => "Copy",
+        "copynumber" => "Copy number",
         "open" => "Open",
         "run" => "Run",
         "save" => "Save",
@@ -222,10 +232,17 @@ pub fn launcher_entries() -> Vec<Entry> {
         ("Files", "Find and open files", "󰈔", "provider", "files"),
         (
             "Calculator",
-            "Calculate and convert units",
+            "Calculate, convert units and money",
             "󰃬",
             "provider",
             "calc",
+        ),
+        (
+            "Quick plot",
+            "Draw functions, vectors and matrices while typing",
+            "󰄪",
+            "provider",
+            "plot",
         ),
         ("Commands", "Run a command", "󰆍", "provider", "runner"),
         (
@@ -326,10 +343,17 @@ impl Item {
                 query.into(),
             ]
         };
-        let image = std::path::Path::new(&self.icon)
+        let plots = self.provider == "plot";
+        let picture = if plots { &self.preview } else { &self.icon };
+        let image = std::path::Path::new(picture)
             .is_absolute()
-            .then_some(self.icon.clone())
+            .then_some(picture.clone())
             .unwrap_or_default();
+        let category = if plots {
+            self.state.concat()
+        } else {
+            String::new()
+        };
         let icon = match self.provider.as_str() {
             "files" if self.icon == "folder" => "󰉋",
             "files" => "󰈔",
@@ -349,6 +373,7 @@ impl Item {
             detail: self.subtext,
             image,
             icon,
+            category,
             command,
             actions: self.actions,
             action_provider: self.provider,
@@ -432,7 +457,7 @@ pub fn query(request: &Request, cancelled: &impl Fn() -> bool) -> Result<Vec<Ent
     send(
         &mut stream,
         0,
-        &serde_json::json!({"providers":request.providers,"query":request.query,"maxresults":256}),
+        &serde_json::json!({"providers":request.providers,"query":request.query,"mode":request.mode,"maxresults":256}),
     )?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut entries = vec![];
@@ -491,6 +516,7 @@ pub fn activate(arguments: &[String]) -> Result<(), String> {
         provider.as_str(),
         "runner" | "websearch" | "menus:repositories" | "desktopapplications"
     ) || (provider == "files" && matches!(action.as_str(), "open" | "opendir"))
+        || (provider == "plot" && action == "open")
     {
         crate::modules::workspaces::launch_context()
     } else {
@@ -580,23 +606,30 @@ impl Service {
                         Task::Query(request) => {
                             Reply::Search(job.generation, job.revision, query(&request, &cancelled))
                         }
-                        Task::Filter(query, entries, web_fallback) => {
-                            let matches = rank_matching(&entries, &query, |_| true, cancelled);
+                        Task::Filter(query, entries, launcher) => {
+                            let ask = |provider: &str| {
+                                let request = Request {
+                                    providers: vec![provider.into()],
+                                    query: query.clone(),
+                                    ..Default::default()
+                                };
+                                self::query(&request, &cancelled)
+                            };
+                            let conversion = (launcher && crate::convert::possible(&query))
+                                .then(|| ask("convert").unwrap_or_default())
+                                .unwrap_or_default();
+                            let matches = if conversion.is_empty() {
+                                rank_matching(&entries, &query, |_| true, cancelled)
+                            } else {
+                                vec![]
+                            };
                             if cancelled() {
                                 continue;
                             }
-                            if matches.is_empty() && web_fallback {
-                                Reply::Search(
-                                    job.generation,
-                                    job.revision,
-                                    self::query(
-                                        &Request {
-                                            providers: vec!["websearch".into()],
-                                            query,
-                                        },
-                                        &cancelled,
-                                    ),
-                                )
+                            if !conversion.is_empty() {
+                                Reply::Search(job.generation, job.revision, Ok(conversion))
+                            } else if matches.is_empty() && launcher {
+                                Reply::Search(job.generation, job.revision, ask("websearch"))
                             } else {
                                 Reply::Filtered(job.generation, job.revision, matches)
                             }
@@ -625,13 +658,13 @@ impl Service {
         generation: u64,
         query: &str,
         entries: &Arc<Vec<Entry>>,
-        web_fallback: bool,
+        launcher: bool,
     ) -> u64 {
         let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         *self.pending.0.lock().unwrap() = Some(Job {
             generation,
             revision,
-            task: Task::Filter(query.into(), entries.clone(), web_fallback),
+            task: Task::Filter(query.into(), entries.clone(), launcher),
         });
         self.pending.1.notify_one();
         revision
@@ -679,17 +712,25 @@ mod tests {
             Request::launcher("apps", "= 1 + 2"),
             Request {
                 providers: vec!["calc".into()],
-                query: "1 + 2".into()
+                query: "1 + 2".into(),
+                ..Default::default()
             }
         );
         assert_eq!(
             Request::launcher("apps", "gh literal-name"),
             Request {
                 providers: vec!["menus:repositories".into()],
-                query: "literal-name".into()
+                query: "literal-name".into(),
+                ..Default::default()
             }
         );
         assert_eq!(Request::launcher("symbols", ":heart").query, ":heart");
+    }
+    #[test]
+    fn commands_may_ask_for_providers_without_a_mode() {
+        let request = r#"{"providers":["files"],"query":"notes"}"#;
+        let request: Request = serde_json::from_str(request).unwrap();
+        assert_eq!(request, Request::launcher("files", "notes"));
     }
     #[test]
     fn activation_accepts_empty_success_frames_and_reports_backend_errors() {

@@ -1,0 +1,22 @@
+[workspace]
+members = ["core", "ui"]
+resolver = "3"
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.88"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev]
+opt-level = 1
+debug = 0
+
+# Drawing needs an optimized core to feel right, even while developing.
+[profile.dev.package.plot-core]
+opt-level = 3

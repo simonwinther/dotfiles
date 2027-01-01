@@ -69,6 +69,8 @@ pub struct DisplayState {
     pub setup: Option<String>,
     pub position: Option<Position>,
     pub switchable: bool,
+    #[serde(default)]
+    pub custom: bool,
     pub diagnostic: Option<String>,
 }
 
@@ -242,16 +244,18 @@ pub fn configured_laptop_plan(
     scale: f64,
     preferences: &[MonitorPreference],
 ) -> Result<Vec<Rule>> {
-    let internal: Vec<_> = ms.iter().filter(|m| m.internal()).collect();
-    let external: Vec<_> = ms.iter().filter(|m| !m.internal()).collect();
+    let (internal, mut external): (Vec<&Monitor>, Vec<&Monitor>) =
+        ms.iter().partition(|m| m.internal());
     ensure!(
-        internal.len() == 1 && external.len() == 1,
-        "laptop arrangements require one panel and one external screen"
+        internal.len() == 1 && !external.is_empty(),
+        "laptop arrangements require one panel and at least one external screen"
     );
-    let mut i = current_rule(internal[0]);
-    let mut e = current_rule(external[0]);
-    i.scale = scale;
-    for (rule, monitor) in [(&mut i, internal[0]), (&mut e, external[0])] {
+    external.sort_by_key(|m| m.x);
+    let configured = |monitor: &Monitor| -> Result<_> {
+        let mut rule = current_rule(monitor);
+        if monitor.internal() {
+            rule.scale = scale;
+        }
         let mut matches: Vec<_> = preferences
             .iter()
             .filter_map(|p| p.identity.score(monitor).map(|s| (s, p)))
@@ -272,31 +276,55 @@ pub fn configured_laptop_plan(
             rule.scale = p.scale;
             rule.transform = p.transform;
         }
+        let size = logical_size(&rule.mode, rule.scale, rule.transform)?;
+        Ok((rule, size))
+    };
+
+    let (mut panel, (pw, ph)) = configured(internal[0])?;
+    let mut row = Vec::with_capacity(external.len());
+    let (mut row_width, mut row_height) = (0i32, 0);
+    for monitor in external {
+        let (mut rule, (width, height)) = configured(monitor)?;
+        rule.x = row_width;
+        row_width = row_width
+            .checked_add(width)
+            .ok_or_else(|| anyhow::anyhow!("external row is too wide"))?;
+        row_height = row_height.max(height);
+        row.push((rule, height));
     }
 
-    let (iw, ih) = logical_size(&i.mode, i.scale, i.transform)?;
-    let (ew, eh) = logical_size(&e.mode, e.scale, e.transform)?;
-    match position {
-        Position::Left => {
-            i.x = 0;
-            i.y = ((eh - ih) / 2).max(0);
-            e.x = iw;
-            e.y = ((ih - eh) / 2).max(0);
+    ensure!(
+        match position {
+            Position::Below => row_height.checked_add(ph),
+            Position::Left | Position::Right => row_width.checked_add(pw),
         }
-        Position::Right => {
-            e.x = 0;
-            e.y = ((ih - eh) / 2).max(0);
-            i.x = ew;
-            i.y = ((eh - ih) / 2).max(0);
-        }
-        Position::Below => {
-            e.x = ((iw - ew) / 2).max(0);
-            e.y = 0;
-            i.x = ((ew - iw) / 2).max(0);
-            i.y = eh;
-        }
+        .is_some(),
+        "combined display dimensions are too large"
+    );
+    let center_y = ((row_height - ph) / 2).max(0);
+    let (row_x, panel_x, panel_y) = match position {
+        Position::Left => (pw, 0, center_y),
+        Position::Right => (0, row_width, center_y),
+        Position::Below => (
+            ((pw - row_width) / 2).max(0),
+            ((row_width - pw) / 2).max(0),
+            row_height,
+        ),
+    };
+    let mut rules = Vec::with_capacity(ms.len());
+    for (mut rule, height) in row {
+        rule.x += row_x;
+        // A shared bottom edge keeps the entire overlap with the panel traversable.
+        rule.y = match position {
+            Position::Below => row_height - height,
+            Position::Left | Position::Right => (row_height.max(ph) - height) / 2,
+        };
+        rules.push(rule);
     }
-    Ok(vec![e, i])
+    panel.x = panel_x;
+    panel.y = panel_y;
+    rules.push(panel);
+    Ok(rules)
 }
 pub fn fallback_plan(ms: &[Monitor]) -> Vec<Rule> {
     // Existing working displays stay exactly as they are; new/disabled outputs are enabled to the right.

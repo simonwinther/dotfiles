@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, io::Write, os::unix::fs::OpenOptionsExt, path::
 pub struct Preferences {
     pub version: u32,
     pub layouts: BTreeMap<String, Position>,
+    pub arrangements: BTreeMap<String, crate::monitors::arrange::Arrangement>,
 }
 impl Preferences {
     pub fn path() -> PathBuf {

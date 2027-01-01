@@ -1,6 +1,6 @@
 use crate::{
     backend::Backend,
-    launch,
+    convert, launch, plot,
     protocol::{Activation, FuzzyInfo, Item, Query, State},
     todo,
 };
@@ -23,6 +23,7 @@ pub const NAMES: &[&str] = &[
     "desktopapplications",
     "files",
     "menus",
+    "plot",
     "providerlist",
     "runner",
     "symbols",
@@ -83,6 +84,8 @@ pub fn query(
             "symbols" => symbols(&request.query, limit, cancelled),
             "unicode" => unicode(&request.query, limit, cancelled),
             "calc" => calculator(backend, &request.query, cancelled)?,
+            "convert" => convert::query(backend, &request.query, cancelled)?,
+            "plot" => plot::query(backend, request, cancelled)?,
             "websearch" => websearch(backend, &request.query),
             "todo" => todo::query(backend, &request.query, limit)?,
             "bluetooth" => native("bluetooth", cancelled)?,
@@ -407,20 +410,11 @@ fn calculator(
             })?
             .collect::<rusqlite::Result<_>>()?);
     }
-    struct Interrupt<'a, F> {
-        deadline: Instant,
-        cancelled: &'a F,
+    let conversion = convert::query(backend, query, cancelled)?;
+    if !conversion.is_empty() {
+        return Ok(conversion);
     }
-    impl<F: Fn() -> bool + Sync> fend_core::Interrupt for Interrupt<'_, F> {
-        fn should_interrupt(&self) -> bool {
-            (self.cancelled)() || Instant::now() >= self.deadline
-        }
-    }
-    let interrupt = Interrupt {
-        deadline: Instant::now() + Duration::from_millis(150),
-        cancelled,
-    };
-    let Some(text) = calculate(query, &interrupt)? else {
+    let Some(text) = evaluate(query, cancelled)? else {
         return Ok(vec![]);
     };
     if text.len() > 20_000 {
@@ -435,6 +429,28 @@ fn calculator(
         actions: vec!["copy".into(), "save".into()],
         ..Default::default()
     }])
+}
+
+pub fn evaluate(
+    query: &str,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> std::io::Result<Option<String>> {
+    struct Interrupt<'a, F> {
+        deadline: Instant,
+        cancelled: &'a F,
+    }
+    impl<F: Fn() -> bool + Sync> fend_core::Interrupt for Interrupt<'_, F> {
+        fn should_interrupt(&self) -> bool {
+            (self.cancelled)() || Instant::now() >= self.deadline
+        }
+    }
+    calculate(
+        query,
+        &Interrupt {
+            deadline: Instant::now() + Duration::from_millis(150),
+            cancelled,
+        },
+    )
 }
 
 // fend recurses without a depth limit, and a stack overflow aborts the service.
@@ -723,6 +739,7 @@ pub fn activate(backend: &Backend, action: &Activation) -> Result<()> {
     match action.provider.as_str() {
         "clipboard" => clipboard_action(backend, action)?,
         "todo" => todo::activate(backend, action)?,
+        "plot" => plot::activate(backend, action)?,
         "desktopapplications" => {
             ensure!(
                 ["start", "new_instance", ""].contains(&action.action.as_str()),
@@ -810,7 +827,7 @@ pub fn activate(backend: &Backend, action: &Activation) -> Result<()> {
             );
             launch::copy_text(backend, &action.identifier, "text/plain;charset=utf-8")?;
         }
-        "calc" => {
+        "calc" | "convert" => {
             let store = backend.store.lock().unwrap();
             match action.action.as_str() {
                 "save" => store.set_setting(
@@ -836,6 +853,11 @@ pub fn activate(backend: &Backend, action: &Activation) -> Result<()> {
                     };
                     drop(store);
                     launch::copy_text(backend, &value, "text/plain;charset=utf-8")?;
+                }
+                "copynumber" => {
+                    drop(store);
+                    let number = action.identifier.split(' ').next().unwrap_or_default();
+                    launch::copy_text(backend, number, "text/plain;charset=utf-8")?;
                 }
                 _ => bail!("Unsupported calculator action"),
             }

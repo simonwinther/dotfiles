@@ -14,12 +14,16 @@ enum Resolution {
 }
 impl Scroll {
     pub fn steps(&mut self, axis: AxisScroll) -> i32 {
+        self.steps_every(36.0, axis)
+    }
+    /// Wheels advance one step per notch; touchpads one step per `pixels`.
+    pub fn steps_every(&mut self, pixels: f64, axis: AxisScroll) -> i32 {
         let movement = if axis.value120 != 0 {
             Some((Resolution::Wheel, axis.value120 as f64 / 120.0))
         } else if axis.discrete != 0 {
             Some((Resolution::Wheel, axis.discrete as f64))
         } else if axis.absolute.is_finite() && axis.absolute != 0.0 {
-            Some((Resolution::Continuous, axis.absolute / 36.0))
+            Some((Resolution::Continuous, axis.absolute / pixels))
         } else {
             None
         };
@@ -148,6 +152,20 @@ mod tests {
             }),
             -1
         );
+    }
+    #[test]
+    fn every_wheel_notch_is_one_step_whatever_its_pixel_distance() {
+        let mut scroll = Scroll::default();
+        let notch = |absolute, value120| AxisScroll {
+            absolute,
+            value120,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            assert_eq!(scroll.steps_every(10.0, notch(15.0, 120)), 1);
+        }
+        assert_eq!(scroll.steps_every(10.0, notch(-15.0, -120)), -1);
+        assert_eq!(scroll.steps_every(10.0, notch(15.0, 0)), 1);
     }
     #[test]
     fn touchpad_deltas_accumulate_and_stops_discard_the_remainder() {

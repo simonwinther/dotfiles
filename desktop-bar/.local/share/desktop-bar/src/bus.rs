@@ -3,7 +3,8 @@ use futures_lite::{Stream, future};
 use std::{
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use zbus::{
@@ -20,15 +21,53 @@ pub fn query<T>(read: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> 
     }))
 }
 
+/// One more rule that another thread sets and clears while `Signals` waits.
+#[derive(Clone, Default)]
+pub struct Temporary(Arc<Mutex<(Option<MessageStream>, Option<Waker>)>>);
+impl Temporary {
+    pub fn set(&self, connection: &Connection, rule: &str) -> zbus::Result<()> {
+        let stream = MessageIterator::for_match_rule(rule, connection, Some(32))?.into_inner();
+        self.replace(Some(stream));
+        Ok(())
+    }
+    pub fn clear(&self) {
+        self.replace(None);
+    }
+    fn replace(&self, stream: Option<MessageStream>) {
+        let (previous, waker) = {
+            let mut shared = self.0.lock().unwrap();
+            (std::mem::replace(&mut shared.0, stream), shared.1.take())
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if let Some(previous) = previous {
+            async_io::block_on(previous.async_drop());
+        }
+    }
+    fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<zbus::Result<Message>>> {
+        let (stream, waker) = &mut *self.0.lock().unwrap();
+        if let Some(stream) = stream
+            && let Poll::Ready(message) = Pin::new(stream).poll_next(cx)
+        {
+            return Poll::Ready(message);
+        }
+        *waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
 pub struct Signals {
     streams: Vec<MessageStream>,
     next: usize,
+    pub temporary: Temporary,
 }
 impl Signals {
     pub fn new(connection: &Connection, rules: &[&str]) -> zbus::Result<Self> {
         let mut signals = Self {
             streams: vec![],
             next: 0,
+            temporary: Temporary::default(),
         };
         for &rule in rules {
             signals
@@ -48,7 +87,7 @@ impl Signals {
                 return Poll::Ready(message);
             }
         }
-        Poll::Pending
+        self.temporary.poll_next(cx)
     }
 }
 impl Iterator for Signals {
@@ -62,6 +101,7 @@ impl Drop for Signals {
         for stream in self.streams.drain(..) {
             async_io::block_on(stream.async_drop());
         }
+        self.temporary.clear();
     }
 }
 
@@ -163,5 +203,31 @@ mod tests {
                 .0,
             "org.example.Filtered.Application"
         );
+
+        // A temporary rule reaches a thread that is already waiting.
+        let temporary = signals.temporary.clone();
+        let (forward, forwarded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for message in signals {
+                let member = message.unwrap().header().member().unwrap().to_string();
+                forward.send(member).unwrap();
+            }
+        });
+        let received = |interface, member: &str| {
+            sender
+                .emit_signal(None::<&str>, "/menu", interface, member, &())
+                .unwrap();
+            forwarded.recv_timeout(Duration::from_millis(500)).ok()
+        };
+        let menu = "org.example.Menu";
+        assert_eq!(received(menu, "Unopened"), None);
+        temporary
+            .set(&receiver, "type='signal',interface='org.example.Menu'")
+            .unwrap();
+        assert_eq!(received(menu, "Open").as_deref(), Some("Open"));
+        temporary.clear();
+        assert_eq!(received(menu, "Closed"), None);
+        let fixed = received("org.example.Filtered.First", "Fixed");
+        assert_eq!(fixed.as_deref(), Some("Fixed"));
     }
 }

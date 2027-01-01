@@ -1,3 +1,4 @@
+pub mod arrange;
 mod identity;
 pub mod ipc;
 mod layout;

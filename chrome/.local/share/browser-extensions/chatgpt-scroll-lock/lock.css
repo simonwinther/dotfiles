@@ -1,0 +1,5 @@
+/* Scroll anchoring can pin the view to new content at the bottom; turn it off while locked. */
+html[data-chatgpt-scroll-lock] *,
+html[data-chatgpt-scroll-lock] {
+  overflow-anchor: none !important;
+}

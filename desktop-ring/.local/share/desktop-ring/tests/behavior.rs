@@ -1,6 +1,7 @@
 use desktop_ring::{
-    core::{Snapshot, menu},
+    core::{Action, Snapshot, config::Config, menu},
     monitors::*,
+    power::PowerAction,
 };
 fn screen(name: &str, model: &str, serial: &str, w: u32, h: u32, scale: f64) -> Monitor {
     Monitor {
@@ -158,6 +159,53 @@ fn laptop_layouts_have_touching_edges_and_centered_alignment() {
     assert_eq!((b[0].x, b[0].y, b[1].x, b[1].y), (0, 0, 480, 1440));
 }
 #[test]
+fn laptop_positions_keep_the_external_row_in_left_to_right_order() {
+    let panel = screen("eDP-1", "Panel", "I", 1920, 1080, 1.2);
+    let mut left = screen("DP-4", "P24q-30", "A", 2560, 1440, 1.0);
+    let mut right = screen("DP-5", "P24q-30", "B", 2560, 1440, 1.0);
+    left.x = 1600;
+    right.x = 4160;
+    let ms = [panel, right, left];
+    let positions = |position| {
+        let rules = laptop_plan(&ms, position, 1.2).unwrap();
+        validate_plan(&rules, &ms).unwrap();
+        assert_eq!(rules[0].output, "DP-4");
+        assert_eq!(rules[1].output, "DP-5");
+        assert_eq!(rules[2].output, "eDP-1");
+        rules.iter().map(|r| (r.x, r.y)).collect::<Vec<_>>()
+    };
+    assert_eq!(positions(Position::Right), [(0, 0), (2560, 0), (5120, 270)]);
+    assert_eq!(positions(Position::Left), [(1600, 0), (4160, 0), (0, 270)]);
+    assert_eq!(
+        positions(Position::Below),
+        [(0, 0), (2560, 0), (1760, 1440)]
+    );
+}
+#[test]
+fn mixed_external_sizes_use_configured_dimensions_and_touch_the_panel_below() {
+    let panel = screen("eDP-1", "Panel", "I", 1920, 1080, 1.0);
+    let landscape = screen("DP-5", "Landscape", "A", 2560, 1440, 1.25);
+    let portrait = screen("DP-4", "Portrait", "B", 1920, 1080, 1.0);
+    let mut preference = MonitorPreference {
+        identity: role(&portrait, 0).identity,
+        mode: "1920x1080@60".into(),
+        scale: 1.0,
+        transform: 3,
+    };
+    let ms = [panel, landscape, portrait];
+    let layout = |position, pref| configured_laptop_plan(&ms, position, 1.2, &[pref]);
+    let below = layout(Position::Below, preference.clone()).unwrap();
+    assert_eq!((below[0].x, below[0].y), (0, 768));
+    assert_eq!((below[1].x, below[1].y), (2048, 0));
+    assert_eq!((below[2].x, below[2].y), (764, 1920));
+    let right = layout(Position::Right, preference.clone()).unwrap();
+    assert_eq!((right[0].x, right[0].y), (0, 384));
+    assert_eq!((right[1].x, right[1].y), (2048, 0));
+    assert_eq!((right[2].x, right[2].y), (3128, 510));
+    preference.mode = "1920x1080@240".into();
+    assert!(layout(Position::Right, preference).is_err());
+}
+#[test]
 fn portrait_external_and_taller_panel_are_aligned_without_negative_positions() {
     let i = screen("eDP-1", "Panel", "I", 1920, 1080, 1.2);
     let mut e = screen("DP-1", "External", "E", 1920, 1080, 1.0);
@@ -168,8 +216,11 @@ fn portrait_external_and_taller_panel_are_aligned_without_negative_positions() {
 #[test]
 fn missing_or_extra_panels_do_not_offer_laptop_positions() {
     let a = screen("DP-1", "A", "A", 1920, 1080, 1.0);
+    let i = screen("eDP-1", "Panel", "I", 1920, 1080, 1.0);
+    let j = screen("eDP-2", "Panel", "J", 1920, 1080, 1.0);
     assert!(laptop_plan(std::slice::from_ref(&a), Position::Left, 1.0).is_err());
-    assert!(laptop_plan(&[a.clone(), a], Position::Left, 1.0).is_err());
+    assert!(laptop_plan(std::slice::from_ref(&i), Position::Left, 1.0).is_err());
+    assert!(laptop_plan(&[i, j, a], Position::Left, 1.0).is_err());
 }
 #[test]
 fn unknown_fallback_preserves_active_screens_and_enables_only_disabled_outputs() {
@@ -207,47 +258,85 @@ fn independent_setups_keep_independent_preferences() {
 fn fixed_desktop_has_no_layout_actions_but_keeps_universal_menu() {
     let mut s = Snapshot::default();
     s.displays.profile = "Desk".into();
-    let m = menu::build(&s);
-    assert_eq!(m.entries.len(), 5);
-    assert!(
-        m.entries[0]
-            .submenu
-            .as_ref()
-            .unwrap()
-            .entries
-            .iter()
-            .all(|e| e.id != "laptop-position")
+    let m = menu::build(&s, &Config::default());
+    let ids: Vec<_> = m.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["displays", "audio-output", "audio-input", "bluetooth"]
     );
+    assert!(m.entries[0].submenu().unwrap().entries.is_empty());
 }
 #[test]
-fn sleep_is_nested_and_unavailable_hardware_cannot_be_selected() {
+fn displays_open_the_editor_directly_when_it_is_the_only_choice() {
+    let mut s = Snapshot::default();
+    s.displays.setup = Some("desk".into());
+    s.displays.monitors = vec![
+        screen("DP-1", "A", "1", 2560, 1440, 1.0),
+        screen("DP-2", "B", "2", 2560, 1440, 1.0),
+    ];
+    let displays = menu::build(&s, &Config::default()).entries.remove(0);
+    assert!(matches!(displays.choice, menu::Choice::Arrange));
+    s.displays.switchable = true;
+    s.displays.position = Some(Position::Below);
+    let displays = menu::build(&s, &Config::default()).entries.remove(0);
+    let entries = &displays.submenu().unwrap().entries;
+    let active: Vec<_> = entries.iter().filter(|e| e.active).collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].label, "Below");
+}
+#[test]
+fn a_connecting_device_never_holds_back_locking() {
     let mut s = Snapshot::default();
     s.power.available = true;
-    let m = menu::build(&s);
-    let system = m
-        .entries
-        .iter()
-        .find(|e| e.id == "system")
-        .unwrap()
-        .submenu
-        .as_ref()
-        .unwrap();
-    assert_eq!(system.entries[0].label, "Sleep");
-    assert!(!system.entries[0].enabled);
     s.power.can_suspend = true;
-    let m = menu::build(&s);
-    let system = m
-        .entries
+    s.busy = Some("/org/bluez/hci0/dev_1".into());
+    assert!(system(&s).iter().all(|e| e.enabled));
+    s.busy = Some(PowerAction::Restart.label().into());
+    assert!(system(&s).iter().all(|e| !e.enabled));
+}
+fn system(s: &Snapshot) -> Vec<menu::Entry> {
+    let m = menu::build(s, &Config::default());
+    let system = m.entries.iter().find(|e| e.id == "system").unwrap();
+    system.submenu().unwrap().entries.clone()
+}
+#[test]
+fn only_actions_that_end_the_session_ask_for_confirmation() {
+    let mut s = Snapshot::default();
+    s.power.available = true;
+    let entries = system(&s);
+    let asks: Vec<_> = entries
         .iter()
-        .find(|e| e.id == "system")
-        .unwrap()
-        .submenu
-        .as_ref()
-        .unwrap();
-    assert!(system.entries[0].enabled && system.entries[0].close);
+        .map(|e| match &e.choice {
+            menu::Choice::Run {
+                confirm,
+                close: true,
+                ..
+            } => (e.label.as_str(), *confirm),
+            other => panic!("{}: {other:?}", e.label),
+        })
+        .collect();
+    assert_eq!(
+        asks,
+        [
+            ("Lock", false),
+            ("Sleep", false),
+            ("Log out", true),
+            ("Restart", true),
+            ("Shut down", true),
+        ]
+    );
+    assert!(!entries[1].enabled, "sleep needs a verified lock");
+    s.power.can_suspend = true;
+    let entries = system(&s);
+    assert!(entries[1].enabled);
     assert!(matches!(
-        system.entries[0].action,
-        Some(desktop_ring::core::Action::Suspend)
+        entries[1].choice,
+        menu::Choice::Run {
+            action: Action::Power {
+                action: PowerAction::Sleep
+            },
+            ..
+        }
     ));
 }
 #[test]
@@ -256,15 +345,23 @@ fn menu_pagination_preserves_all_entries() {
         id: "root".into(),
         label: "test".into(),
         entries: (0..30)
-            .map(|i| menu::Entry::info(&i.to_string(), "device", "", "x"))
+            .map(|i| {
+                menu::Entry::new(
+                    &i.to_string(),
+                    "device",
+                    menu::Symbol::Bluetooth,
+                    menu::Choice::Nothing,
+                )
+            })
             .collect(),
+        ..Default::default()
     };
     let mut p = menu::paged(&m);
     let mut count = 0;
     loop {
         assert!(p.entries.len() <= 8);
-        count += p.entries.iter().filter(|e| e.submenu.is_none()).count();
-        if let Some(next) = p.entries.iter().find_map(|e| e.submenu.clone()) {
+        count += p.entries.iter().filter(|e| e.submenu().is_none()).count();
+        if let Some(next) = p.entries.iter().find_map(|e| e.submenu().cloned()) {
             p = next;
         } else {
             break;
@@ -290,6 +387,8 @@ fn every_device_submenu_is_paginated_and_keeps_each_device_once() {
             label: format!("Headset {i}"),
             connected: i == 0,
             audio: true,
+            kind: Default::default(),
+            battery: None,
         });
         devices.push(path);
     }
@@ -312,13 +411,13 @@ fn every_device_submenu_is_paginated_and_keeps_each_device_once() {
         assert!(m.entries.len() <= 8, "{}: {}", m.id, m.entries.len());
         for e in &m.entries {
             ids.push(e.id.clone());
-            if let Some(submenu) = &e.submenu {
+            if let Some(submenu) = e.submenu() {
                 visit(submenu, ids);
             }
         }
     }
     let mut ids = vec![];
-    visit(&menu::paged(&menu::build(&s)), &mut ids);
+    visit(&menu::paged(&menu::build(&s, &Config::default())), &mut ids);
     for device in &devices {
         assert_eq!(ids.iter().filter(|id| *id == device).count(), 1, "{device}");
     }

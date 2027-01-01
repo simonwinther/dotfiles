@@ -76,6 +76,7 @@ impl Loader {
                             let (path, kind) = &key;
                             let image = match kind {
                                 ImageKind::Icon => load_icon(path),
+                                ImageKind::Graph => crate::assets::png(path),
                                 _ => match load_thumbnail(path, *kind, cancelled) {
                                     Ok(image) => Some(image),
                                     Err(error) => {

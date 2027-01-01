@@ -2,6 +2,7 @@ use crate::{
     applications::Catalog,
     config::{Config, Paths},
     events::Events,
+    plot::Plotter,
     store::Store,
 };
 use anyhow::Result;
@@ -12,6 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 pub struct Backend {
@@ -20,6 +22,9 @@ pub struct Backend {
     pub store: Mutex<Store>,
     pub reader: Mutex<Store>,
     pub applications: Mutex<Catalog>,
+    pub plotter: Mutex<Plotter>,
+    /// When the last download of exchange rates started.
+    pub rates_tried: Mutex<Option<SystemTime>>,
     pub events: Events,
     pub paused: AtomicBool,
     pub position: AtomicI64,
@@ -50,6 +55,8 @@ impl Backend {
                 reader: Mutex::new(store.reader()?),
                 store: Mutex::new(store),
                 applications: Mutex::new(Catalog::default()),
+                plotter: Mutex::default(),
+                rates_tried: Mutex::default(),
                 events: Events::default(),
                 paused: AtomicBool::new(paused),
                 position: AtomicI64::new(position),

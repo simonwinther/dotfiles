@@ -88,6 +88,10 @@ impl Theme {
     pub fn dim(&self) -> Color {
         self.text().alpha(0.55)
     }
+    /// The color of the notch and everything that grows out of it.
+    pub fn notch(&self) -> &'static str {
+        if self.light { "#f8fafc" } else { "#000000" }
+    }
     pub fn pill(&self) -> Color {
         if self.light {
             Color::hex("#ffffff").alpha(0.70)

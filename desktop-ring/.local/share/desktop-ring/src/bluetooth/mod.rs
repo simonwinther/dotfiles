@@ -1,4 +1,4 @@
-use crate::core::Event;
+use crate::core::{DeviceKind, Event};
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,10 @@ pub struct Device {
     pub label: String,
     pub connected: bool,
     pub audio: bool,
+    #[serde(default)]
+    pub kind: DeviceKind,
+    #[serde(default)]
+    pub battery: Option<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -43,6 +47,53 @@ pub enum BluetoothAction {
     Power { path: String, on: bool },
     Connect { path: String },
     Disconnect { path: String },
+}
+impl BluetoothAction {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Power { path, .. } | Self::Connect { path } | Self::Disconnect { path } => path,
+        }
+    }
+}
+// BlueZ reports freedesktop icon names.
+fn kind(icon: &str) -> DeviceKind {
+    match icon {
+        "audio-headphones" => DeviceKind::Headphones,
+        "audio-headset" => DeviceKind::Headset,
+        "audio-card" => DeviceKind::Speaker,
+        "phone" => DeviceKind::Phone,
+        "input-keyboard" => DeviceKind::Keyboard,
+        "input-mouse" | "input-tablet" => DeviceKind::Mouse,
+        "input-gaming" => DeviceKind::Gamepad,
+        "computer" | "video-display" => DeviceKind::Display,
+        _ => DeviceKind::Unknown,
+    }
+}
+/// BlueZ reports failures such as `br-connection-page-timeout`; say what to do instead.
+pub fn explain(error: &anyhow::Error, action: &BluetoothAction, state: &BluetoothState) -> String {
+    let name = state
+        .devices
+        .iter()
+        .find(|d| d.path == action.path())
+        .map_or("The device", |d| d.label.as_str());
+    let reason = format!("{error:#}").to_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|w| reason.contains(w));
+    if mentions(&[
+        "timeout",
+        "timed out",
+        "noreply",
+        "host-down",
+        "host is down",
+        "refused",
+    ]) {
+        format!("{name} didn't answer. Is it on and nearby?")
+    } else if mentions(&["profile-unavailable"]) {
+        format!("{name} is in use by another device or needs pairing again.")
+    } else if mentions(&["notready", "not ready", "not-powered", "blocked"]) {
+        "Bluetooth is off or blocked.".into()
+    } else {
+        format!("{name}: {error}")
+    }
 }
 fn string(p: &HashMap<String, OwnedValue>, k: &str) -> String {
     p.get(k)
@@ -99,6 +150,10 @@ pub async fn discover(connection: &Connection) -> Result<BluetoothState> {
                 label: string(p, "Alias"),
                 connected: boolean(p, "Connected"),
                 audio: icon.contains("audio") || icon.contains("headset"),
+                kind: kind(&icon),
+                battery: interfaces
+                    .get("org.bluez.Battery1")
+                    .and_then(|b| u8::try_from(b.get("Percentage")?).ok()),
             });
         }
     }
@@ -131,6 +186,22 @@ pub async fn act(
                 state.devices.iter().any(|d| d.path == *path),
                 "paired Bluetooth device disappeared"
             );
+            if matches!(action, BluetoothAction::Connect { .. })
+                && let Some(adapter) = state
+                    .adapters
+                    .iter()
+                    .find(|a| !a.powered && path.starts_with(&format!("{}/", a.path)))
+            {
+                Proxy::new(
+                    connection,
+                    "org.bluez",
+                    OwnedObjectPath::try_from(adapter.path.clone())?,
+                    "org.bluez.Adapter1",
+                )
+                .await?
+                .set_property("Powered", true)
+                .await?;
+            }
             let proxy = Proxy::new(
                 connection,
                 "org.bluez",
@@ -232,6 +303,37 @@ pub async fn resume_watch(tx: mpsc::Sender<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_failures_name_the_device_and_suggest_a_fix() {
+        let state = BluetoothState {
+            devices: vec![Device {
+                path: "/pods".into(),
+                address: String::new(),
+                label: "AirPods".into(),
+                connected: false,
+                audio: true,
+                kind: DeviceKind::Headphones,
+                battery: None,
+            }],
+            ..Default::default()
+        };
+        let action = BluetoothAction::Connect {
+            path: "/pods".into(),
+        };
+        let say = |error: &str| explain(&anyhow::anyhow!("{error}"), &action, &state);
+        let asleep = "AirPods didn't answer. Is it on and nearby?";
+        assert_eq!(
+            say("org.bluez.Error.Failed: br-connection-page-timeout"),
+            asleep
+        );
+        assert_eq!(say("Bluetooth operation timed out"), asleep);
+        assert_eq!(
+            say("org.bluez.Error.NotReady: Resource Not Ready"),
+            "Bluetooth is off or blocked."
+        );
+        assert_eq!(say("something new"), "AirPods: something new");
+    }
 
     #[tokio::test]
     async fn signal_bursts_leave_one_refresh_per_discovery_and_preserve_resume_order() {
