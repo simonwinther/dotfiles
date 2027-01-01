@@ -116,6 +116,7 @@ rows reuses those images. Closing releases them from memory. Original files
 are used for copy and paste.
 
 Motion's transparent layer keeps a fixed envelope at the monitor's top edge.
+It rests below fullscreen applications and rises above them only while a menu is open.
 The compact bar and expanded content draw into the same persistent surface, so
 the compositor does not animate or position a separate popup. The input region
 follows the painted shape; the surrounding transparent area accepts no clicks. Width and height use

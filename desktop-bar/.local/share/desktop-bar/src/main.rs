@@ -127,6 +127,8 @@ struct Morph {
     /// panel, the area keeps receiving the pointer until the pointer leaves
     /// it, so a resting cursor neither closes the panel nor clicks outside.
     sticky: Option<Rect>,
+    /// Layer the bar returns to after a panel drawn on its own surface closes.
+    resting_layer: Option<Layer>,
 }
 impl Morph {
     fn dimensions(&self) -> (f32, f32) {
@@ -140,6 +142,9 @@ impl Drop for Morph {
     fn drop(&mut self) {
         self.keyboard
             .set_keyboard_interactivity(KeyboardInteractivity::None);
+        if let Some(layer) = self.resting_layer {
+            self.keyboard.set_layer(layer);
+        }
         self.keyboard.commit();
     }
 }
@@ -1892,6 +1897,10 @@ impl App {
         let Ok(canvas) = canvas else {
             return;
         };
+        let resting_layer = matches!(window, FloatingWindow::Root(_)).then(|| {
+            bar.layer.set_layer(Layer::Overlay);
+            self.resting_layer()
+        });
         window.wl_surface().commit();
         self.floating = Some(Floating {
             canvas,
@@ -1927,6 +1936,7 @@ impl App {
                 auto_hide: bar.view.hover.is_some(),
                 pointer_inside: bar.view.hover.is_some(),
                 sticky: None,
+                resting_layer,
             }),
         });
         if let Some(f) = &mut self.floating
@@ -1936,7 +1946,17 @@ impl App {
             self.paint_popup();
         }
     }
+    /// The compositor hides the top layer behind fullscreen windows. Only an
+    /// open panel raises its bar above them.
+    fn resting_layer(&self) -> Layer {
+        if self.preview {
+            Layer::Overlay
+        } else {
+            Layer::Top
+        }
+    }
     fn sync_outputs(&mut self) {
+        let resting_layer = self.resting_layer();
         let outputs: Vec<_> = self.outputs.outputs().collect();
         self.bars.retain(|bar| {
             outputs.contains(&bar.output)
@@ -2019,12 +2039,15 @@ impl App {
                     bar.view.force = true;
                 }
                 bar.layer.set_size(if motion { width } else { 0 }, height);
-                bar.layer
-                    .set_layer(if self.preview || (self.theme.motion() && !bar.minimal) {
-                        Layer::Overlay
-                    } else {
-                        Layer::Top
-                    });
+                let panel_open = self
+                    .floating
+                    .as_ref()
+                    .is_some_and(|f| f.name == name && matches!(f.window, FloatingWindow::Root(_)));
+                bar.layer.set_layer(if panel_open {
+                    Layer::Overlay
+                } else {
+                    resting_layer
+                });
                 bar.layer
                     .set_exclusive_zone(if self.preview || self.menus_only {
                         -1
@@ -2059,11 +2082,7 @@ impl App {
             let layer = self.layers.create_layer_surface(
                 &self.qh,
                 root,
-                if self.preview || motion {
-                    Layer::Overlay
-                } else {
-                    Layer::Top
-                },
+                resting_layer,
                 Some(format!("desktop-bar-{name}")),
                 Some(&output),
             );
