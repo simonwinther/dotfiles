@@ -34,6 +34,7 @@ pub struct Request {
     pub providers: Vec<String>,
     pub query: String,
     /// What a provider has to know besides the query.
+    #[serde(default)]
     pub mode: String,
 }
 impl Request {
@@ -124,6 +125,7 @@ pub fn action_label(action: &str) -> &str {
         "active" => "Start task",
         "inactive" => "Pause task",
         "copy" => "Copy",
+        "copynumber" => "Copy number",
         "open" => "Open",
         "run" => "Run",
         "save" => "Save",
@@ -230,7 +232,7 @@ pub fn launcher_entries() -> Vec<Entry> {
         ("Files", "Find and open files", "󰈔", "provider", "files"),
         (
             "Calculator",
-            "Calculate and convert units",
+            "Calculate, convert units and money",
             "󰃬",
             "provider",
             "calc",
@@ -604,24 +606,30 @@ impl Service {
                         Task::Query(request) => {
                             Reply::Search(job.generation, job.revision, query(&request, &cancelled))
                         }
-                        Task::Filter(query, entries, web_fallback) => {
-                            let matches = rank_matching(&entries, &query, |_| true, cancelled);
+                        Task::Filter(query, entries, launcher) => {
+                            let ask = |provider: &str| {
+                                let request = Request {
+                                    providers: vec![provider.into()],
+                                    query: query.clone(),
+                                    ..Default::default()
+                                };
+                                self::query(&request, &cancelled)
+                            };
+                            let conversion = (launcher && crate::convert::possible(&query))
+                                .then(|| ask("convert").unwrap_or_default())
+                                .unwrap_or_default();
+                            let matches = if conversion.is_empty() {
+                                rank_matching(&entries, &query, |_| true, cancelled)
+                            } else {
+                                vec![]
+                            };
                             if cancelled() {
                                 continue;
                             }
-                            if matches.is_empty() && web_fallback {
-                                Reply::Search(
-                                    job.generation,
-                                    job.revision,
-                                    self::query(
-                                        &Request {
-                                            providers: vec!["websearch".into()],
-                                            query,
-                                            ..Default::default()
-                                        },
-                                        &cancelled,
-                                    ),
-                                )
+                            if !conversion.is_empty() {
+                                Reply::Search(job.generation, job.revision, Ok(conversion))
+                            } else if matches.is_empty() && launcher {
+                                Reply::Search(job.generation, job.revision, ask("websearch"))
                             } else {
                                 Reply::Filtered(job.generation, job.revision, matches)
                             }
@@ -650,13 +658,13 @@ impl Service {
         generation: u64,
         query: &str,
         entries: &Arc<Vec<Entry>>,
-        web_fallback: bool,
+        launcher: bool,
     ) -> u64 {
         let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         *self.pending.0.lock().unwrap() = Some(Job {
             generation,
             revision,
-            task: Task::Filter(query.into(), entries.clone(), web_fallback),
+            task: Task::Filter(query.into(), entries.clone(), launcher),
         });
         self.pending.1.notify_one();
         revision
@@ -717,6 +725,12 @@ mod tests {
             }
         );
         assert_eq!(Request::launcher("symbols", ":heart").query, ":heart");
+    }
+    #[test]
+    fn commands_may_ask_for_providers_without_a_mode() {
+        let request = r#"{"providers":["files"],"query":"notes"}"#;
+        let request: Request = serde_json::from_str(request).unwrap();
+        assert_eq!(request, Request::launcher("files", "notes"));
     }
     #[test]
     fn activation_accepts_empty_success_frames_and_reports_backend_errors() {

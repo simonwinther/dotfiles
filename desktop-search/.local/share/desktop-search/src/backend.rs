@@ -13,6 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 pub struct Backend {
@@ -22,6 +23,8 @@ pub struct Backend {
     pub reader: Mutex<Store>,
     pub applications: Mutex<Catalog>,
     pub plotter: Mutex<Plotter>,
+    /// When the last download of exchange rates started.
+    pub rates_tried: Mutex<Option<SystemTime>>,
     pub events: Events,
     pub paused: AtomicBool,
     pub position: AtomicI64,
@@ -53,6 +56,7 @@ impl Backend {
                 store: Mutex::new(store),
                 applications: Mutex::new(Catalog::default()),
                 plotter: Mutex::default(),
+                rates_tried: Mutex::default(),
                 events: Events::default(),
                 paused: AtomicBool::new(paused),
                 position: AtomicI64::new(position),

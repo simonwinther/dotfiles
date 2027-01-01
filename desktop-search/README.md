@@ -5,13 +5,20 @@ replaces the Go provider service. Both bar styles use the native menu renderer;
 Walker is no longer needed for launcher modes or fallback dialogs.
 
 The backend provides applications, files, PATH commands, calculator results,
-symbols, Unicode, web search, repositories, notifications, Bluetooth, tasks and graphs.
+symbols, Unicode, web search, repositories, notifications, Bluetooth, tasks, graphs and
+conversions.
 The calculator uses fend for arithmetic and unit conversions. Its expression
 syntax differs from Qalculate. Each evaluation runs on its own short-lived
 thread with a 256 MiB virtual stack and a 150 ms deadline, so deeply nested or
 long-running expressions return nothing instead of aborting the service. Files are searched with fd on demand; application
 metadata is cached. Nucleo provides Unicode-aware fuzzy scoring with reused
 matcher scratch space and parsed patterns. Device catalogs and authentication reuse the Rust bar.
+Conversions such as `5 ft 3 in to cm` and `29,18 euro to dkk` also use fend for units. Money
+uses the daily reference rates of the European Central Bank, which cover about 30 currencies.
+`curl` downloads the whole table when money is converted and the last download is more than
+four hours old, so the amounts stay on the computer. The table is kept in
+`$XDG_CACHE_HOME/desktop-search`, and every answer shows the day of its rate. Without a
+connection the last table is used.
 Graphs come from one `plot --previews` process, started with the first formula. It leaves after
 20 seconds without work, and takes its pictures with it.
 Configured desktop menus use their existing argument lists.
@@ -55,7 +62,7 @@ the portable launcher uses `desktop-search-build` and the shared build helper;
 source snapshots and binaries stay in the XDG cache. The bar connects directly to the native search socket for additional providers.
 
 Rust tests cover storage, ordering, pins, limits, scheduling, wire formats,
-helper cancellation and calculator nesting deeper than a query worker's stack.
+helper cancellation, conversions and calculator nesting deeper than a query worker's stack.
 `tests/test_desktop_search.py` exercises private sockets, both encodings,
 provider actions, import, restart persistence and expressions that once aborted
 the service. The bar's

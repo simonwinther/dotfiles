@@ -28,7 +28,8 @@ new typing supersedes stale work. Idle matching workers sleep.
 
 Launcher prefixes are `/` for modes, `.` for files, `:` for symbols, `=` for the
 calculator, `@` for web search, `>` for commands, `$` for clipboard, `gh ` for
-repositories and `plot ` for graphs, which are drawn while you type. Named modes also
+repositories and `plot ` for graphs, which are drawn while you type. Conversions such
+as `5 m to cm` and `29.18 euro to dkk` need no prefix. Named modes also
 include Unicode and tasks. Ctrl+O opens item and
 provider actions, including running commands in a terminal, calculator history
 and task creation. Ctrl+Y activates a result while keeping the picker open.

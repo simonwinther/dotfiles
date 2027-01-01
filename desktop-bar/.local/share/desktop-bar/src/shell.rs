@@ -194,6 +194,8 @@ pub struct Model {
     pub clear_after_action: Option<String>,
     pub notice: Option<Notice>,
     pub graph: crate::plot::State,
+    /// The last conversion, which stays until the next answer.
+    pub conversion: Option<Entry>,
 }
 impl Model {
     pub fn new(page: Page, generation: u64, theme: &Theme) -> Self {
@@ -347,6 +349,7 @@ impl Model {
             clear_after_action: None,
             notice: None,
             graph: Default::default(),
+            conversion: None,
         };
         model.filter();
         model.select_current();
@@ -366,6 +369,9 @@ impl Model {
     pub fn size(&self) -> (u32, u32) {
         if self.plots() {
             return crate::plot::SIZE;
+        }
+        if self.conversion.is_some() {
+            return crate::convert::SIZE;
         }
         match self.page {
             Page::Apps => (480, 336),
@@ -521,6 +527,10 @@ impl Model {
                     .into(),
             );
         }
+        if self.conversion.is_some() && crate::convert::answer(&self.entries).is_none() {
+            // The answer on screen belongs to an earlier text.
+            return None;
+        }
         self.filtered
             .get(self.selected)
             .map(|&i| self.entries[i].command.clone())
@@ -661,6 +671,8 @@ impl Model {
     pub fn hit(&self, x: f32, y: f32, width: f32) -> Option<usize> {
         if self.plots() {
             crate::plot::hit(x, y)
+        } else if self.conversion.is_some() {
+            crate::convert::hit(x, y)
         } else if self.page == Page::Clipboard {
             self.clipboard
                 .layout()
@@ -891,6 +903,10 @@ impl Model {
         }
         if plots {
             crate::plot::draw(self, p, text, t, s, opacity);
+            return;
+        }
+        if let Some(entry) = &self.conversion {
+            crate::convert::draw(entry, p, text, t, s, opacity);
             return;
         }
         if self.loading {
@@ -1546,6 +1562,9 @@ impl Service {
             }
             return;
         }
+        model
+            .conversion
+            .take_if(|_| !crate::convert::possible(&model.query));
         if model.plots() {
             let mut request = model.request();
             request.mode.clone_from(&model.graph.look);

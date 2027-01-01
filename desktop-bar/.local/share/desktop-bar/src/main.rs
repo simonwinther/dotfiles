@@ -6,6 +6,7 @@ mod assets;
 mod audio_commands;
 mod bus;
 mod clipboard;
+mod convert;
 mod desktop;
 mod draw;
 mod editor;
@@ -889,6 +890,7 @@ impl App {
                     }
                     Err(error) => model.error = error,
                 }
+                model.conversion = convert::answer(&model.entries).cloned();
                 model.filter();
                 self.shell.images(model);
             }
@@ -902,6 +904,7 @@ impl App {
                     );
                 }
                 model.loading = false;
+                model.conversion = None;
                 model.filtered = filtered;
                 if model.page == shell::Page::Clipboard {
                     model.filtered.retain(|&i| {

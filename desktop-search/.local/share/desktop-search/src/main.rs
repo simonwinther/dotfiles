@@ -3,6 +3,7 @@ mod backend;
 mod client;
 mod collector;
 mod config;
+mod convert;
 mod edits;
 mod events;
 #[path = "../../../../../desktop-bar/.local/share/desktop-bar/src/fuzzy.rs"]
@@ -14,6 +15,7 @@ mod plot;
 mod process;
 mod protocol;
 mod providers;
+mod rates;
 mod server;
 mod store;
 mod todo;

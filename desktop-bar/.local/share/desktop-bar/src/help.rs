@@ -64,6 +64,7 @@ impl Model {
                         ("Ctrl O", "Item and provider actions"),
                         ("Ctrl Y", "Activate and keep open"),
                         ("plot x^2", "Draw formulas while typing"),
+                        ("5 euro to dkk", "Convert money and units"),
                     ],
                     page if page.gallery() => vec![
                         ("Left / Right", "Browse cards"),
