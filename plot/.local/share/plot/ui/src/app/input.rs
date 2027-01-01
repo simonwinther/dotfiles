@@ -125,7 +125,8 @@ impl App {
                 let at = self
                     .pointer
                     .filter(|p| self.hit == Hit::Nothing && self.room().contains(p[0], p[1]));
-                self.act_at(at.unwrap_or_else(|| self.middle()));
+                let place = at.and_then(|at| self.place_at(at));
+                self.act_at(at.unwrap_or_else(|| self.middle()), place);
             }
             Key::Tab | Key::ISO_Left_Tab => self.run(Command::Deep),
             Key::Home => self.run(Command::Reset),
@@ -468,7 +469,7 @@ impl App {
                 self.selected.set(row);
             }
             self.touch(&[Layer::Graph, Layer::List]);
-            self.act_at(at);
+            self.act_at(at, self.place_at(at));
             self.hold = Some(Hold::Flick { at });
             return;
         }
@@ -493,7 +494,7 @@ impl App {
             if !(self.selected.is_several() && self.selected.rows.contains(&row)) {
                 self.select(Some(row).filter(|row| *row < self.document.rows.len()));
             }
-            self.act_at(at);
+            self.act_at(at, None);
             self.hold = Some(Hold::Flick { at });
             return;
         }
@@ -543,19 +544,22 @@ impl App {
     }
     /// Write down a new point.
     fn point_at(&mut self, at: Spot) {
-        if self.deep {
-            return;
+        if let Some(place) = self.place_at(at) {
+            self.put(actions::point(&self.document.rows, place));
         }
-        let place = self.on_grid(self.view.to_plane(at));
-        let near = |axis: usize| {
-            format::plain(format::rounded(place[axis], 1.0 / self.view.unit[axis]), 10)
-        };
-        let name = actions::free_point(&self.document.rows);
-        let text = format!("{name} = ({}, {})", near(0), near(1));
-        self.document.rows.push(Row::new(text));
-        self.document.commit();
-        self.refresh();
-        self.select(Some(self.document.rows.len() - 1));
+    }
+    /// The place on the plane that the pointer means. In space, it could be at any depth.
+    fn place_at(&self, at: Spot) -> Option<Spot> {
+        if self.deep {
+            return None;
+        }
+        let found = self.found.as_ref();
+        found.and_then(|found| found.exact).or_else(|| {
+            let marked = found.and_then(|found| found.at);
+            let place = self.on_grid(self.view.to_plane(marked.unwrap_or(at)));
+            // Adding zero leaves no negative one.
+            Some([0, 1].map(|k| format::rounded(place[k], 1.0 / self.view.unit[k]) + 0.0))
+        })
     }
     /// Grid lines attract, because most points belong on them.
     fn on_grid(&self, place: Spot) -> Spot {

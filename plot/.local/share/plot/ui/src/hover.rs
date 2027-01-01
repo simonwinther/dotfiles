@@ -21,6 +21,8 @@ pub struct Found {
     pub row: usize,
     /// On the screen, or nothing when it is everywhere.
     pub at: Option<Spot>,
+    /// On the plane, for special places such as zeros and extremes.
+    pub exact: Option<Spot>,
     /// Whether a dot shows the place.
     pub dot: bool,
     pub text: String,
@@ -103,6 +105,7 @@ pub fn on_plane(drawing: &Drawing, rows: &[Row], view: &View, pointer: Spot) -> 
         return Some(Found {
             row: special.row,
             at: Some(view.to_screen(special.at)),
+            exact: Some(special.at.map(format::cleaned)),
             dot: true,
             text,
         });
@@ -119,6 +122,7 @@ pub fn on_plane(drawing: &Drawing, rows: &[Row], view: &View, pointer: Spot) -> 
         let found = |at: Spot, text: String| Found {
             row,
             at: Some(at),
+            exact: None,
             dot: true,
             text,
         };
@@ -228,6 +232,7 @@ fn everywhere(
     values.next().map(|(row, value)| Found {
         row,
         at: None,
+        exact: None,
         dot: false,
         text: format!("{} ↦ {value}", format::position(&at, 10)),
     })
@@ -291,6 +296,7 @@ pub fn in_space(drawing: &Drawing, rows: &[Row], density: f64, pointer: Spot) ->
         let found = |at: Spot, dot: bool, text: String| Found {
             row,
             at: Some(at),
+            exact: None,
             dot,
             text,
         };
@@ -380,6 +386,7 @@ fn on_surface(
     Some(Found {
         row,
         at: Some(at.map(|v| (v + 0.5) / density)),
+        exact: None,
         dot: false,
         text: format::position(&place, 5),
     })

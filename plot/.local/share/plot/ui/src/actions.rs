@@ -2,8 +2,10 @@
 use crate::engine::{Row, SERIES_NAMES};
 use plot_core::{
     numeric,
+    program::Machine,
     sheet::{Kind, Line, Object},
     syntax::{self, Body, COORDINATES, Expr},
+    view::Spot,
     write,
 };
 use std::{ops::Range, path::PathBuf};
@@ -23,6 +25,8 @@ pub enum Act {
         text: String,
         select: Range<usize>,
     },
+    /// Add a line for something that belongs where the ring was opened.
+    Place(String),
     Open(Menu),
     Do(Command),
 }
@@ -127,6 +131,8 @@ fn command(label: &str, sign: Sign, command: Command) -> Entry {
 pub struct State {
     /// The visible horizontal range.
     pub range: (f64, f64),
+    /// The place on the plane that the ring was opened for, if there is one.
+    pub place: Option<Spot>,
     pub deep: bool,
     pub pi: bool,
     pub paper: bool,
@@ -150,8 +156,12 @@ const VECTORS: [&str; 6] = ["v", "w", "u", "a", "b", "c"];
 const MATRICES: [&str; 6] = ["A", "B", "C", "M", "N", "D"];
 const NUMBERS: [&str; 6] = ["a", "b", "c", "d", "k", "m"];
 
-pub fn free_point(rows: &[Row]) -> &'static str {
-    free(&POINTS, rows)
+/// The line of a new point.
+pub fn point(rows: &[Row], place: Spot) -> String {
+    format!("{} = {}", free(&POINTS, rows), coordinates(place))
+}
+fn coordinates([x, y]: Spot) -> String {
+    format!("({x}, {y})")
 }
 
 /// A line's text for a copy, which needs a name of its own.
@@ -281,6 +291,16 @@ fn is_upright(line: &Line) -> bool {
     line.objects.last().is_some_and(is_function) && !is_equation(line)
 }
 
+/// What a function takes at a place, if it has a value there.
+fn input(line: &Line, place: Spot) -> Option<f64> {
+    let Some(Object::Function { f, sideways }) = line.objects.last() else {
+        return None;
+    };
+    let input = place[usize::from(*sideways)];
+    let value = Machine::new(f.clone()).at(&[input]);
+    value.is_finite().then_some(input)
+}
+
 /// Whether a line is a function of x and y that can be calculated with.
 fn is_height(line: &Line) -> bool {
     matches!(line.objects.last(), Some(Object::Surface(_))) && !is_equation(line)
@@ -377,13 +397,15 @@ pub fn menu(rows: &[Row], lines: &[Line], row: Option<usize>, state: State) -> M
 fn about(rows: &[Row], lines: &[Line], row: usize, state: State) -> Menu {
     let line = &lines[row];
     let mut entries = vec![];
-    let solvable = slope(line).map(|f| (f, "(0, 1)")).or_else(|| {
+    let solvable = slope(line).map(|f| (f, 2, "(0, 1)")).or_else(|| {
         let (equations, size) = flow(rows, lines, row)?;
-        let place = if size == 3 { "(2, 1, 1)" } else { "(2, 1)" };
-        Some((equations, place))
+        let usual = if size == 3 { "(2, 1, 1)" } else { "(2, 1)" };
+        Some((equations, size, usual))
     });
-    if let Some((equation, place)) = solvable {
-        let start = free_point(rows);
+    if let Some((equation, size, usual)) = solvable {
+        let start = free(&POINTS, rows);
+        let place = state.place.filter(|_| size == 2);
+        let place = place.map_or_else(|| usual.into(), coordinates);
         let lines = vec![
             format!("ode({equation}, {start})"),
             format!("{start} = {place}"),
@@ -445,11 +467,12 @@ fn about(rows: &[Row], lines: &[Line], row: usize, state: State) -> Menu {
                     sign(Sign::Turning),
                     &[format!("extrema({name})")],
                 );
-                add(
-                    "Tangent",
-                    sign(Sign::Tangent),
-                    &[format!("tangent({name}, {start})"), format!("{start} = 1")],
-                );
+                let touch = state.place.and_then(|place| input(line, place));
+                let tangent = [
+                    format!("tangent({name}, {start})"),
+                    format!("{start} = {}", touch.unwrap_or(1.0)),
+                ];
+                add("Tangent", sign(Sign::Tangent), &tangent);
                 if let Some(g) = other(lines, row, |l| l.kind == Kind::Function) {
                     add(
                         "Intersect",
@@ -996,6 +1019,18 @@ fn new(rows: &[Row], state: State) -> Menu {
             },
         )
     };
+    let put = |label: &str, sign: Sign, names: &[&str], place: Option<Spot>, usual: &str| {
+        let head = format!("{} = ", free(names, rows));
+        match place {
+            Some(place) => {
+                let line = head + &coordinates(place);
+                entry(label, Icon::Drawn(sign), Act::Place(line))
+            }
+            None => write(label, Icon::Drawn(sign), head, usual),
+        }
+    };
+    // An arrow to the origin would have no length.
+    let tip = state.place.filter(|place| *place != [0.0; 2]);
     let f = free(&FUNCTIONS, rows);
     let entries = vec![
         write(
@@ -1004,24 +1039,14 @@ fn new(rows: &[Row], state: State) -> Menu {
             format!("{f}(x) = "),
             "x^2",
         ),
-        write(
-            "Vector",
-            Icon::Drawn(Sign::Vector),
-            format!("{} = ", free(&VECTORS, rows)),
-            "(2, 1)",
-        ),
+        put("Vector", Sign::Vector, &VECTORS, tip, "(2, 1)"),
         write(
             "Matrix",
             Icon::Formula("[a, b; c, d]"),
             format!("{} = ", free(&MATRICES, rows)),
             "[1, 1; 0, 1]",
         ),
-        write(
-            "Point",
-            Icon::Drawn(Sign::Point),
-            format!("{} = ", free(&POINTS, rows)),
-            "(1, 2)",
-        ),
+        put("Point", Sign::Point, &POINTS, state.place, "(1, 2)"),
         write(
             "Surface",
             Icon::Drawn(Sign::Cube),
@@ -1209,14 +1234,20 @@ mod tests {
         ] {
             let sheet = rows(sheet);
             let lines = read(&sheet);
-            let menu = menu(&sheet, &lines, Some(0), State::default());
-            let added = try_all(&sheet, &menu);
-            let fits = if least == 0 {
-                added == 0
-            } else {
-                added >= least
-            };
-            assert!(fits, "{}: {added}", sheet[0].text);
+            for place in [None, Some([0.5, -1.25])] {
+                let state = State {
+                    place,
+                    ..State::default()
+                };
+                let menu = menu(&sheet, &lines, Some(0), state);
+                let added = try_all(&sheet, &menu);
+                let fits = if least == 0 {
+                    added == 0
+                } else {
+                    added >= least
+                };
+                assert!(fits, "{} at {place:?}: {added}", sheet[0].text);
+            }
         }
     }
 

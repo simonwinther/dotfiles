@@ -93,7 +93,7 @@ const KEYS: [(&str, &str); 26] = [
     ("Ctrl N  Ctrl O", "Start or open a sheet"),
     ("Shift click", "Select several, to use them together"),
     ("Double click", "Edit a curve, or add a point"),
-    ("Right click", "Show actions, and flick to choose one"),
+    ("Right click", "Show actions there, and flick to choose one"),
     ("Shift or Ctrl and wheel", "Stretch one axis"),
 ];
 

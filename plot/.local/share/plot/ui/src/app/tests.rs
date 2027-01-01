@@ -81,6 +81,20 @@ fn card(app: &App, row: usize) -> Spot {
     let card = app.list.cards[row].bounds;
     [card.x + 0.45 * card.width, card.y + 16.0]
 }
+/// Open the ring a little beside a place on the plane.
+fn act_near(app: &mut App, place: Spot) {
+    let at = app.view.to_screen(place);
+    click(app, 3, [at[0] - 3.0, at[1] + 2.0]);
+}
+/// What the entry was last told to select.
+fn selected_text(app: &mut App) -> Option<String> {
+    let wishes = app.take_wishes().into_iter().rev();
+    let mut edits = wishes.filter_map(|wish| match wish {
+        Wish::Edit(text, select) => Some(text[select].to_owned()),
+        _ => None,
+    });
+    edits.next()
+}
 /// Choose an entry of the open ring by its name.
 fn choose(app: &mut App, label: &str) {
     let entries = app.ring.as_ref().unwrap().entries();
@@ -239,14 +253,145 @@ fn the_ring_adds_lines_and_undo_removes_them() {
     app.select(None);
     press(&mut app, Key::space);
     choose(&mut app, "Vector");
-    let Some(Wish::Edit(text, select)) = app
-        .take_wishes()
-        .into_iter()
-        .rfind(|w| matches!(w, Wish::Edit(..)))
-    else {
-        panic!()
+    let replaced = selected_text(&mut app);
+    assert_eq!(replaced.as_deref(), Some("(2, 1)"), "ready to be replaced");
+}
+
+#[test]
+fn points_and_vectors_go_where_the_ring_was_opened() {
+    let mut app = app(&["P = (1, 2)"]);
+    for (place, label, line) in [
+        ([3.0, 1.0], "Point", "Q = (3, 1)"),
+        ([0.0, 0.0], "Point", "R = (0, 0)"),
+        ([-2.0, -3.5], "Vector", "v = (-2, -3.5)"),
+    ] {
+        let view = app.view;
+        act_near(&mut app, place);
+        choose(&mut app, label);
+        assert_eq!(texts(&app).last(), Some(&line));
+        assert!(app.editing.is_none(), "nothing is left to type");
+        assert_eq!(app.selected.rows, [app.document.rows.len() - 1]);
+        assert_eq!(app.view, view);
+    }
+    for _ in 0..2 {
+        app.key(Key::z, CONTROL);
+    }
+    rest(&mut app);
+    assert_eq!(texts(&app), ["P = (1, 2)", "Q = (3, 1)"]);
+
+    // An arrow without a length could not be seen.
+    act_near(&mut app, [0.0, 0.0]);
+    app.take_wishes();
+    choose(&mut app, "Vector");
+    assert_eq!(selected_text(&mut app).as_deref(), Some("(2, 1)"));
+}
+
+#[test]
+fn places_stay_where_they_are_when_the_ring_does_not() {
+    let mut app = app(&["x^2"]);
+    app.view = View::new((40.0, 60.0), (30.0, 43.0), app.size);
+    app.shifted();
+    rest(&mut app);
+    let view = app.view;
+    let far = |a: Spot, b: Spot| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let last = |app: &App| {
+        let handles = app.document.handles(&app.lines);
+        app.view.to_screen(handles.last().unwrap().at)
     };
-    assert_eq!(&text[select], "(2, 1)", "what to replace is selected");
+    // The ring has no room around a place at the edge.
+    let edge = [1194.0, 640.0];
+    click(&mut app, 3, edge);
+    assert!(far(app.ring.as_ref().unwrap().center, edge) > 100.0);
+    choose(&mut app, "Point");
+    assert!(far(last(&app), edge) < 10.0);
+
+    // Choosing in one movement ends somewhere else.
+    let start = [700.0, 300.0];
+    app.motion(Some(start));
+    app.press(3, start, 1, PLAIN);
+    let end = [start[0] + 90.0, start[1] + 90.0];
+    app.motion(Some(end));
+    app.release(end);
+    rest(&mut app);
+    assert_eq!(app.document.rows.len(), 3);
+    assert!(far(last(&app), start) < 10.0);
+    assert_eq!(app.view, view, "the origin may stay out of sight");
+}
+
+#[test]
+fn keys_use_the_place_under_the_pointer() {
+    let mut app = app(&["x^2"]);
+    let at = app.view.to_screen([4.0, -1.0]);
+    app.motion(Some(at));
+    press(&mut app, Key::space);
+    choose(&mut app, "Point");
+    assert_eq!(texts(&app), ["x^2", "P = (4, -1)"]);
+
+    // Over the list or outside of the window, there is no such place.
+    for nowhere in [Some(card(&app, 0)), None] {
+        app.finish();
+        app.select(None);
+        app.motion(nowhere);
+        press(&mut app, Key::space);
+        choose(&mut app, "Point");
+        assert_eq!(selected_text(&mut app).as_deref(), Some("(1, 2)"));
+    }
+
+    let mut space = self::app(&["(1, 2, 3)"]);
+    assert!(space.deep);
+    click(&mut space, 3, [1100.0, 100.0]);
+    choose(&mut space, "Point");
+    assert_eq!(selected_text(&mut space).as_deref(), Some("(1, 2)"));
+}
+
+#[test]
+fn tangents_touch_the_curve_where_the_ring_was_opened() {
+    let mut app = app(&["sin(x)"]);
+    for (x, line) in [(-2.0, "a = -2"), (1.23, "a = 1.23")] {
+        let at = app.view.to_screen([x, x.sin()]);
+        click(&mut app, 3, at);
+        choose(&mut app, "Tangent");
+        assert_eq!(texts(&app), ["f(x) = sin(x)", "tangent(f, a)", line]);
+        app.key(Key::z, CONTROL);
+        rest(&mut app);
+    }
+    // The grid is close to the maximum, but the marked place counts.
+    act_near(&mut app, [FRAC_PI_2, 1.0]);
+    choose(&mut app, "Tangent");
+    let shown = app.lines[1].shown.as_ref().map(write::plain);
+    assert_eq!(shown.as_deref(), Some("1"), "exactly level");
+
+    // A function without a value there gets the usual tangent.
+    for (formula, line) in [("ln(x)", "a = 1"), ("x^2", "a = -3")] {
+        let mut app = self::app(&[formula]);
+        app.select(Some(0));
+        let at = app.view.to_screen([-3.0, -2.0]);
+        app.motion(Some(at));
+        press(&mut app, Key::space);
+        choose(&mut app, "Tangent");
+        assert_eq!(texts(&app).last(), Some(&line));
+    }
+}
+
+#[test]
+fn solutions_pass_through_the_place_under_the_pointer() {
+    for (sheet, place) in [
+        (&["y' = x - y"][..], "P = (3, 1)"),
+        (&["x' = y, y' = -x"], "P = (3, 1)"),
+        (&["x' = [y, -x, z]"], "P = (2, 1, 1)"),
+    ] {
+        let mut app = app(sheet);
+        if app.deep {
+            press(&mut app, Key::Tab);
+        }
+        app.select(Some(0));
+        let at = app.view.to_screen([3.0, 1.0]);
+        app.motion(Some(at));
+        press(&mut app, Key::space);
+        choose(&mut app, "Solution");
+        assert_eq!(texts(&app).last(), Some(&place), "{sheet:?}");
+        assert!(app.lines.iter().all(|line| line.problem.is_none()));
+    }
 }
 
 #[test]

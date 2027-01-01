@@ -72,6 +72,14 @@ impl App {
         self.edit(self.document.rows.len() - 1, select);
     }
 
+    /// Add a finished line. The view stays, because its place can be seen already.
+    pub(super) fn put(&mut self, text: String) {
+        self.document.rows.push(Row::new(text));
+        self.document.commit();
+        self.refresh();
+        self.select(Some(self.document.rows.len() - 1));
+    }
+
     /// The text in the entry has changed, or the cursor in it.
     pub fn typed(&mut self, text: &str, cursor: usize) {
         let Some(editing) = &mut self.editing else {
@@ -225,6 +233,7 @@ impl App {
         State {
             range: self.view.range(0),
             deep: self.deep,
+            place: None,
             pi: self.pi,
             paper: self.paper,
             playing: self
@@ -243,14 +252,19 @@ impl App {
     pub(super) fn clearing(&self) -> Rect {
         Rect::new(0.0, 0.0, self.size[0], hints::hints_bounds(self.room()).y)
     }
-    /// Open the ring for the selected lines, or for the sheet.
-    pub(super) fn act_at(&mut self, at: Spot) {
+    /// Open the ring for the selected lines, or for the sheet. What it adds goes to a place on
+    /// the plane, if there is one.
+    pub(super) fn act_at(&mut self, at: Spot, place: Option<Spot>) {
         self.finish();
         let (rows, lines) = (&self.document.rows, &self.lines);
+        let state = State {
+            place,
+            ..self.state()
+        };
         let menu = if self.selected.is_several() {
-            actions::together(rows, lines, &self.selected.rows, self.state())
+            actions::together(rows, lines, &self.selected.rows, state)
         } else {
-            actions::menu(rows, lines, self.selected.last(), self.state())
+            actions::menu(rows, lines, self.selected.last(), state)
         };
         self.open_ring(menu, at);
     }
@@ -305,6 +319,10 @@ impl App {
             Act::Write { text, select } => {
                 self.close_ring();
                 self.write(&text, Some(select));
+            }
+            Act::Place(text) => {
+                self.close_ring();
+                self.put(text);
             }
             Act::Do(command) => {
                 // Settings stay open to show their new state.

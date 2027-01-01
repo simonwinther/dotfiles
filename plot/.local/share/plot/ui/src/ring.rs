@@ -351,7 +351,7 @@ impl Ring {
         let setter = Setter { context, digits: 6 };
         let added = self.selected.and_then(|i| match &self.entries()[i].act {
             Act::Add { lines, .. } => typeset(&setter, lines.first()?, 16.0),
-            Act::Write { text, .. } => typeset(&setter, text, 16.0),
+            Act::Write { text, .. } | Act::Place(text) => typeset(&setter, text, 16.0),
             _ => None,
         });
         ink(cr, palette.ink, 0.95);

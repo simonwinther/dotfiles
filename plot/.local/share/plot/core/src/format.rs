@@ -109,6 +109,23 @@ pub fn exact(value: f64) -> Option<Exact> {
     })
 }
 
+impl Exact {
+    pub fn value(&self) -> f64 {
+        let factor = match self.factor {
+            Factor::None => 1.0,
+            Factor::Pi => PI,
+            Factor::Root(root) => root.sqrt(),
+        };
+        self.above * factor / self.below
+    }
+}
+
+/// A calculated value without the noise in its last digits.
+pub fn cleaned(value: f64) -> f64 {
+    let short = || plain(value, 14).parse().unwrap_or(value);
+    exact(value).map_or_else(short, |exact| exact.value())
+}
+
 impl std::fmt::Display for Exact {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let sign = if self.above < 0.0 { "−" } else { "" };
@@ -185,6 +202,23 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn calculated_values_lose_their_noise() {
+        for (value, clean) in [
+            (PI / 2.0 + 3e-14, PI / 2.0),
+            (-(2f64.sqrt()) / 2.0 - 1e-15, -(2f64.sqrt()) / 2.0),
+            (1.0 / 3.0 - 2e-15, 1.0 / 3.0),
+            (0.7 * 0.7, 0.49),
+            (1.0 - 1e-16, 1.0),
+            (-1e-7, -1e-7),
+            (0.0, 0.0),
+        ] {
+            assert_eq!(cleaned(value), clean, "{value}");
+        }
+        assert!(cleaned(f64::NAN).is_nan());
+        assert_eq!(cleaned(f64::INFINITY), f64::INFINITY);
     }
 
     #[test]

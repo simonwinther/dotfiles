@@ -54,6 +54,9 @@ With the pointer:
 - Hold the pointer over a curve to read its values. It catches zeros, extremes and
   intersections. In a system of differential equations it names the places of rest, such as
   a saddle or a center.
+- Right-click the place that you mean. A new point and the tip of a new vector go there, and
+  a tangent touches the curve there. With a differential equation selected, Space starts its
+  solution under the pointer.
 - Hold the right button and flick to choose from the ring in one movement.
 
 Every sheet is saved while you work, so closing never asks. `plot` opens the last one again.
