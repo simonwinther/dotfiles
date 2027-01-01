@@ -26,6 +26,23 @@ function M.pop_window()
     end
 end
 
+-- Hides an app's own toolbars by telling it that it is fullscreen, while the
+-- window keeps its current tiled, floating or full-width size.
+function M.toggle_streaming_mode()
+    local window = hl.get_active_window()
+    if not window then
+        return
+    end
+    local fullscreen = 2
+    local size = window.fullscreen == fullscreen and 0 or window.fullscreen
+    local streaming = window.fullscreen_client == fullscreen
+    hl.dispatch(hl.dsp.window.fullscreen_state({
+        window = window,
+        internal = size,
+        client = streaming and size or fullscreen,
+    }))
+end
+
 -- Window names: labels on the desktop (window-labels) and badges in the
 -- hyprspace overview. The running window-labels instance is the state.
 function M.window_names_shown()

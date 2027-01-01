@@ -7,11 +7,7 @@ hl.bind("SUPER + J", hl.dsp.layout("togglesplit"), { description = "Toggle windo
 hl.bind("SUPER + P", hl.dsp.window.pseudo(), { description = "Pseudo window" })
 hl.bind("SUPER + T", hl.dsp.window.float(), { description = "Toggle window floating/tiling" })
 hl.bind("SUPER + F", hl.dsp.window.fullscreen({ mode = "fullscreen" }), { description = "Full screen" })
-hl.bind(
-    "SUPER + CTRL + F",
-    hl.dsp.window.fullscreen_state({ internal = 0, client = 2 }),
-    { description = "Tiled full screen" }
-)
+hl.bind("SUPER + CTRL + F", require("actions").toggle_streaming_mode, { description = "Streaming mode (hide app toolbars)" })
 hl.bind("SUPER + ALT + F", hl.dsp.window.fullscreen({ mode = "maximized" }), { description = "Full width" })
 hl.bind("SUPER + O", require("actions").pop_window, { description = "Pop window out (float & pin)" })
 hl.bind(
